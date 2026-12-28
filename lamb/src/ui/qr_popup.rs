@@ -1,0 +1,2241 @@
+use crate::config::{save_config, AppConfig};
+use crate::core::activity::{ActivityEntry, ActivityOutcome};
+use crate::core::engine::LambEngine;
+use crate::core::state::{unix_now_ms, GameflowPhase};
+use crate::transport::auth::{AuthEvent, AuthManager, PublicPairedDevice};
+use crate::transport::net_ip::list_lan_interfaces;
+use crate::ui::autostart;
+use crate::ui::clipboard::copy_text_to_clipboard;
+use crate::ui::gdiplus::{rgb, to_colorref, GpCanvas};
+use crate::ui::qr_model::QrPopupModel;
+use crate::ui::{make_int_resource, to_wide};
+use crate::updater::{self, ReleaseInfo, UpdateCheckResult};
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::Notify;
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
+    LOGPIXELSX, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DrawIconEx,
+    GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadImageW, PostMessageW,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, DI_NORMAL, GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOMOVE, SWP_NOZORDER, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU,
+};
+
+const POPUP_CLASS_NAME: &str = "KindredLinkQrPopup";
+const TIMER_REFRESH_ID: usize = 1;
+const WM_UPDATE_RESULT: u32 = WM_APP + 10;
+const WM_POPUP_REFRESH: u32 = WM_APP + 11;
+const WM_RESCAN_RESULT: u32 = WM_APP + 12;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+const DWMWA_CAPTION_COLOR: u32 = 35;
+const DWMWA_TEXT_COLOR: u32 = 36;
+
+// Tamaño lógico único para las 3 vistas (escalado por DPI)
+const BASE_CLIENT_W: i32 = 380;
+const BASE_CLIENT_H: i32 = 520;
+const BASE_CLIENT_H_EXPANDED: i32 = 660;
+const MAX_VISIBLE_DEVICES: usize = 4;
+const MAX_VISIBLE_LOG_ROWS: usize = 6;
+
+// Paleta clara Kindred refinada (ARGB para GDI+)
+const C_BG: u32 = rgb(0xF6, 0xF5, 0xFA); // #F6F5FA
+const C_SURFACE: u32 = rgb(0xFF, 0xFF, 0xFF); // #FFFFFF
+const C_LOG_SURFACE: u32 = rgb(0xFA, 0xF9, 0xFC); // #FAF9FC
+const C_BORDER: u32 = rgb(0xE5, 0xE1, 0xEE); // #E5E1EE
+const C_DIVIDER: u32 = rgb(0xEA, 0xE6, 0xF2); // #EAE6F2
+const C_INK: u32 = rgb(0x1A, 0x0F, 0x24); // #1A0F24
+const C_MUTED: u32 = rgb(0x5E, 0x52, 0x70); // #5E5270
+const C_SUBTLE: u32 = rgb(0x7B, 0x6F, 0x8E); // #7B6F8E
+
+const C_PRIMARY: u32 = rgb(0x2E, 0x15, 0x45); // #2E1545 (violeta profundo Kindred)
+const C_PRIMARY_HOVER: u32 = rgb(0x3D, 0x1D, 0x5A); // #3D1D5A
+const C_PRIMARY_PRESS: u32 = rgb(0x1E, 0x0C, 0x2E); // #1E0C2E
+
+const C_SEC_HOVER: u32 = rgb(0xF2, 0xEF, 0xF8); // #F2EFF8
+const C_SEC_PRESS: u32 = rgb(0xE8, 0xE3, 0xF2); // #E8E3F2
+const C_SEC_BORDER: u32 = rgb(0xDD, 0xD6, 0xEA); // #DDD6EA
+
+const C_DANGER_BG: u32 = rgb(0xFF, 0xF5, 0xF6); // #FFF5F6
+const C_DANGER_HOVER: u32 = rgb(0xFE, 0xEC, 0xEF); // #FEECEF
+const C_DANGER_PRESS: u32 = rgb(0xFC, 0xDC, 0xE2); // #FCDCE2
+const C_DANGER_BORDER: u32 = rgb(0xF6, 0xCF, 0xD6); // #F6CFD6
+const C_DANGER_INK: u32 = rgb(0xBE, 0x12, 0x3C); // #BE123C
+
+const C_OK: u32 = rgb(0x10, 0xB9, 0x81); // #10B981
+const C_OK_TEXT: u32 = rgb(0x05, 0x96, 0x69); // #059669
+const C_OK_HALO: u32 = rgb(0xD1, 0xFA, 0xE5); // #D1FAE5
+const C_IDLE_DOT: u32 = rgb(0x9C, 0x93, 0xAB); // #9C93AB
+const C_IDLE_HALO: u32 = rgb(0xEC, 0xE8, 0xF3); // #ECE8F3
+const C_SWITCH_OFF: u32 = rgb(0xD5, 0xCE, 0xE0); // #D5CEE0
+const C_SWITCH_OFF_HOVER: u32 = rgb(0xC6, 0xBD, 0xD5); // #C6BDD5
+const C_WHITE: u32 = rgb(0xFF, 0xFF, 0xFF);
+const C_VERSION_BG: u32 = rgb(0xEC, 0xE8, 0xF4);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupView {
+    Status,
+    Qr,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HitAction {
+    ToggleSettings,
+    CopyLink,
+    NewCode,
+    SwitchIp,
+    PairAnother,
+    RevokeAll,
+    RescanLol,
+    ToggleLog,
+    ToggleAutostart,
+    CheckUpdate,
+    InstallUpdate,
+    Unpair(usize),
+}
+
+#[derive(Clone)]
+struct HitRegion {
+    action: HitAction,
+    rect: RECT,
+}
+
+#[derive(Debug, Clone)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading,
+    Error(String),
+}
+
+/// Snapshot visual desacoplado de HWND para renderizado real y tests de vista previa.
+struct SceneData<'a> {
+    view: PopupView,
+    model: &'a QrPopupModel,
+    lcu_connected: bool,
+    phase_label: &'a str,
+    devices: &'a [PublicPairedDevice],
+    recent_activity: &'a [ActivityEntry],
+    log_expanded: bool,
+    rescan_busy: bool,
+    rescan_feedback: Option<(String, bool)>,
+    pairing_banner: Option<String>,
+    autostart_on: bool,
+    update_state: &'a UpdateUiState,
+    hovered: Option<HitAction>,
+    pressed: Option<HitAction>,
+    logo_icon: HICON,
+    now_ms: u64,
+    scale: f32,
+}
+
+#[derive(Clone, Copy)]
+enum BtnStyle {
+    Primary,
+    Secondary,
+    Danger,
+    Ghost,
+}
+
+static ACTIVE_POPUP_HWND: AtomicIsize = AtomicIsize::new(0);
+static CLASS_REGISTERED: AtomicIsize = AtomicIsize::new(0);
+
+/// Cierra la ventana emergente de Lamb si se encuentra abierta.
+pub fn close_qr_popup() {
+    let existing = ACTIVE_POPUP_HWND.load(Ordering::SeqCst);
+    if existing != 0 {
+        unsafe {
+            DestroyWindow(existing as HWND);
+        }
+    }
+}
+
+struct PopupContext {
+    view: PopupView,
+    model: QrPopupModel,
+    engine: Arc<LambEngine>,
+    auth: Arc<AuthManager>,
+    data_dir: PathBuf,
+    config: Arc<RwLock<AppConfig>>,
+    rt_handle: tokio::runtime::Handle,
+    tray_hwnd: HWND,
+    popup_shutdown: Arc<Notify>,
+    update_state: Arc<Mutex<UpdateUiState>>,
+    rescan_busy: bool,
+    rescan_feedback: Arc<Mutex<Option<(String, bool, u64)>>>,
+    pairing_banner: Arc<Mutex<Option<(String, u64)>>>,
+    visible_devices: Vec<PublicPairedDevice>,
+    recent_activity: Vec<ActivityEntry>,
+    log_expanded: bool,
+    hit_regions: Vec<HitRegion>,
+    hovered: Option<HitAction>,
+    pressed: Option<HitAction>,
+    tracking_mouse: bool,
+    dpi_scale: f32,
+    logo_icon: HICON,
+}
+
+fn logical_client_height(view: PopupView, log_expanded: bool) -> i32 {
+    if view == PopupView::Status && log_expanded {
+        BASE_CLIENT_H_EXPANDED
+    } else {
+        BASE_CLIENT_H
+    }
+}
+
+fn scale_px(logical: i32, scale: f32) -> i32 {
+    (logical as f32 * scale).round() as i32
+}
+
+fn scale_f(logical: f32, scale: f32) -> f32 {
+    logical * scale
+}
+
+unsafe fn query_dpi_scale(hwnd: HWND) -> f32 {
+    let hdc = GetDC(hwnd);
+    if hdc.is_null() {
+        return 1.0;
+    }
+    let dpi = GetDeviceCaps(hdc, LOGPIXELSX as i32).max(96);
+    ReleaseDC(hwnd, hdc);
+    dpi as f32 / 96.0
+}
+
+/// Abre la micro-ventana nativa GDI+ (Estado / QR / Ajustes) o la trae al frente si ya está abierta.
+#[allow(clippy::too_many_arguments)]
+pub fn show_or_focus_qr_popup(
+    engine: Arc<LambEngine>,
+    auth: Arc<AuthManager>,
+    data_dir: PathBuf,
+    config: Arc<RwLock<AppConfig>>,
+    port: u16,
+    rt_handle: tokio::runtime::Handle,
+    tray_hwnd: HWND,
+    initial_view: PopupView,
+) {
+    let effective_view = if initial_view == PopupView::Status && auth.device_count() == 0 {
+        PopupView::Qr
+    } else {
+        initial_view
+    };
+
+    let existing = ACTIVE_POPUP_HWND.load(Ordering::SeqCst);
+    if existing != 0 {
+        let hwnd = existing as HWND;
+        unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupContext;
+            if !ptr.is_null() {
+                let ctx = &mut *ptr;
+                ctx.view = effective_view;
+                ctx.tray_hwnd = tray_hwnd;
+                ctx.visible_devices = ctx.auth.list_devices();
+                ctx.recent_activity = ctx.engine.recent_activity();
+                ctx.hovered = None;
+                ctx.pressed = None;
+                if effective_view == PopupView::Qr {
+                    refresh_qr_challenge(ctx);
+                }
+                sync_window_size(hwnd, ctx);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            SetForegroundWindow(hwnd);
+        }
+        return;
+    }
+
+    let preferred = config
+        .read()
+        .ok()
+        .and_then(|c| c.preferred_lan_ip.clone());
+    let challenge = auth.create_pairing_challenge();
+    let interfaces = list_lan_interfaces(preferred.as_deref());
+    let model = QrPopupModel::new(interfaces, preferred.as_deref(), port, challenge);
+    let visible_devices = auth.list_devices();
+    let recent_activity = engine.recent_activity();
+
+    unsafe {
+        let hinstance = GetModuleHandleW(std::ptr::null());
+        let class_name = to_wide(POPUP_CLASS_NAME);
+
+        if CLASS_REGISTERED
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let icon =
+                LoadImageW(hinstance, make_int_resource(1), IMAGE_ICON, 0, 0, 0) as HICON;
+
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(popup_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: icon,
+                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        }
+
+        let dpi_scale = query_dpi_scale(std::ptr::null_mut());
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let client_w = scale_px(BASE_CLIENT_W, dpi_scale);
+        let client_h = scale_px(logical_client_height(effective_view, false), dpi_scale);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: client_w,
+            bottom: client_h,
+        };
+        AdjustWindowRectEx(&mut rect, style, 0, 0);
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        let x = (GetSystemMetrics(SM_CXSCREEN) - win_w) / 2;
+        let y = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            to_wide("Lamb").as_ptr(),
+            style,
+            x,
+            y,
+            win_w,
+            win_h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        // Barra de título clara integrada con #F6F5FA
+        let dark_mode: i32 = 0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &dark_mode as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let caption_color: COLORREF = to_colorref(C_BG);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption_color as *const _ as *const _,
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+        let text_color: COLORREF = to_colorref(C_INK);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            &text_color as *const _ as *const _,
+            std::mem::size_of::<COLORREF>() as u32,
+        );
+
+        let icon_px = scale_px(24, dpi_scale);
+        let logo_icon =
+            LoadImageW(hinstance, make_int_resource(1), IMAGE_ICON, icon_px, icon_px, 0) as HICON;
+
+        let popup_shutdown = Arc::new(Notify::new());
+        let pairing_banner = Arc::new(Mutex::new(None));
+        let rescan_feedback = Arc::new(Mutex::new(None));
+
+        let mut auth_rx = auth.subscribe();
+        let mut state_rx = engine.subscribe_state();
+        let mut activity_rx = engine.subscribe_activity();
+        let watcher_shutdown = Arc::clone(&popup_shutdown);
+        let watcher_banner = Arc::clone(&pairing_banner);
+        let hwnd_addr = hwnd as isize;
+        rt_handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = watcher_shutdown.notified() => break,
+                    ev = auth_rx.recv() => {
+                        match ev {
+                            Ok(AuthEvent::Paired { device_name, already_paired }) => {
+                                let msg = if already_paired {
+                                    "Este dispositivo ya estaba vinculado".to_string()
+                                } else {
+                                    format!("¡{device_name} vinculado!")
+                                };
+                                if let Ok(mut b) = watcher_banner.lock() {
+                                    *b = Some((msg, unix_now_ms().saturating_add(4000)));
+                                }
+                                if ACTIVE_POPUP_HWND.load(Ordering::SeqCst) == hwnd_addr {
+                                    PostMessageW(hwnd_addr as HWND, WM_POPUP_REFRESH, 1, 0);
+                                }
+                            }
+                            Ok(AuthEvent::Revoked) => {
+                                if ACTIVE_POPUP_HWND.load(Ordering::SeqCst) == hwnd_addr {
+                                    PostMessageW(hwnd_addr as HWND, WM_POPUP_REFRESH, 0, 0);
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if ACTIVE_POPUP_HWND.load(Ordering::SeqCst) == hwnd_addr {
+                                    PostMessageW(hwnd_addr as HWND, WM_POPUP_REFRESH, 0, 0);
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    res = state_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        if ACTIVE_POPUP_HWND.load(Ordering::SeqCst) == hwnd_addr {
+                            PostMessageW(hwnd_addr as HWND, WM_POPUP_REFRESH, 0, 0);
+                        }
+                    }
+                    res = activity_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        if ACTIVE_POPUP_HWND.load(Ordering::SeqCst) == hwnd_addr {
+                            PostMessageW(hwnd_addr as HWND, WM_POPUP_REFRESH, 0, 0);
+                        }
+                    }
+                }
+            }
+        });
+
+        let boxed = Box::new(PopupContext {
+            view: effective_view,
+            model,
+            engine,
+            auth,
+            data_dir,
+            config,
+            rt_handle,
+            tray_hwnd,
+            popup_shutdown,
+            update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
+            rescan_busy: false,
+            rescan_feedback,
+            pairing_banner,
+            visible_devices,
+            recent_activity,
+            log_expanded: false,
+            hit_regions: Vec::new(),
+            hovered: None,
+            pressed: None,
+            tracking_mouse: false,
+            dpi_scale,
+            logo_icon,
+        });
+        let raw_ptr = Box::into_raw(boxed);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
+
+        ACTIVE_POPUP_HWND.store(hwnd as isize, Ordering::SeqCst);
+        SetTimer(hwnd, TIMER_REFRESH_ID, 1000, None);
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe fn sync_window_size(hwnd: HWND, ctx: &PopupContext) {
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    let client_w = scale_px(BASE_CLIENT_W, ctx.dpi_scale);
+    let client_h = scale_px(
+        logical_client_height(ctx.view, ctx.log_expanded),
+        ctx.dpi_scale,
+    );
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: client_w,
+        bottom: client_h,
+    };
+    AdjustWindowRectEx(&mut rect, style, 0, 0);
+    SetWindowPos(
+        hwnd,
+        std::ptr::null_mut(),
+        0,
+        0,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        SWP_NOMOVE | SWP_NOZORDER,
+    );
+}
+
+fn refresh_qr_challenge(ctx: &mut PopupContext) {
+    let preferred = ctx
+        .config
+        .read()
+        .ok()
+        .and_then(|c| c.preferred_lan_ip.clone());
+    let challenge = ctx.auth.create_pairing_challenge();
+    let interfaces = list_lan_interfaces(preferred.as_deref());
+    ctx.model
+        .refresh_challenge(challenge, interfaces, preferred.as_deref());
+}
+
+fn hit_test(regions: &[HitRegion], x: i32, y: i32) -> Option<HitAction> {
+    regions.iter().rev().find_map(|r| {
+        (x >= r.rect.left && x < r.rect.right && y >= r.rect.top && y < r.rect.bottom)
+            .then_some(r.action)
+    })
+}
+
+fn point_from_lparam(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+unsafe fn handle_action(hwnd: HWND, ctx: &mut PopupContext, action: HitAction) {
+    match action {
+        HitAction::ToggleSettings => {
+            let has_devices = !ctx.visible_devices.is_empty();
+            ctx.view = match ctx.view {
+                PopupView::Status => PopupView::Settings,
+                PopupView::Settings => {
+                    if has_devices {
+                        PopupView::Status
+                    } else {
+                        PopupView::Qr
+                    }
+                }
+                PopupView::Qr => {
+                    if has_devices {
+                        PopupView::Status
+                    } else {
+                        PopupView::Settings
+                    }
+                }
+            };
+            ctx.hovered = None;
+            ctx.pressed = None;
+            sync_window_size(hwnd, ctx);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        HitAction::CopyLink => {
+            if copy_text_to_clipboard(&ctx.model.current_url()).is_ok() {
+                ctx.model.copied_until_ms = Some(unix_now_ms().saturating_add(2500));
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+        HitAction::NewCode => {
+            refresh_qr_challenge(ctx);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        HitAction::SwitchIp => {
+            if let Some(new_ip) = ctx.model.cycle_interface() {
+                if let Ok(mut cfg) = ctx.config.write() {
+                    cfg.preferred_lan_ip = Some(new_ip.to_string());
+                    let _ = save_config(&ctx.data_dir, &cfg);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+        HitAction::PairAnother => {
+            refresh_qr_challenge(ctx);
+            ctx.view = PopupView::Qr;
+            ctx.hovered = None;
+            ctx.pressed = None;
+            sync_window_size(hwnd, ctx);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        HitAction::RevokeAll => {
+            let _ = ctx.auth.revoke_all();
+            ctx.visible_devices.clear();
+            refresh_qr_challenge(ctx);
+            ctx.view = PopupView::Qr;
+            ctx.hovered = None;
+            ctx.pressed = None;
+            sync_window_size(hwnd, ctx);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        HitAction::Unpair(idx) => {
+            if let Some(dev) = ctx.visible_devices.get(idx).cloned() {
+                let _ = ctx.auth.revoke_device(&dev.id);
+                ctx.visible_devices = ctx.auth.list_devices();
+                if ctx.visible_devices.is_empty() {
+                    refresh_qr_challenge(ctx);
+                    ctx.view = PopupView::Qr;
+                    ctx.hovered = None;
+                    sync_window_size(hwnd, ctx);
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+        HitAction::ToggleLog => {
+            ctx.log_expanded = !ctx.log_expanded;
+            ctx.recent_activity = ctx.engine.recent_activity();
+            sync_window_size(hwnd, ctx);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        HitAction::RescanLol => {
+            if !ctx.rescan_busy {
+                ctx.rescan_busy = true;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                let eng = Arc::clone(&ctx.engine);
+                let fb = Arc::clone(&ctx.rescan_feedback);
+                let hwnd_addr = hwnd as isize;
+                ctx.rt_handle.spawn(async move {
+                    let res = eng.rescan_lcu().await;
+                    let short = if res.lcu_connected {
+                        "¡Conectado!"
+                    } else if res.lockfile_found {
+                        "Conectando…"
+                    } else {
+                        "No encontrado"
+                    };
+                    if let Ok(mut g) = fb.lock() {
+                        *g = Some((
+                            short.to_string(),
+                            res.lcu_connected || res.lockfile_found,
+                            unix_now_ms().saturating_add(4000),
+                        ));
+                    }
+                    if ACTIVE_POPUP_HWND.load(Ordering::SeqCst) == hwnd_addr {
+                        PostMessageW(hwnd_addr as HWND, WM_RESCAN_RESULT, 0, 0);
+                    }
+                });
+            }
+        }
+        HitAction::ToggleAutostart => {
+            let next = !autostart::is_autostart_enabled();
+            let _ = autostart::set_autostart_enabled(next);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        HitAction::CheckUpdate => {
+            let can_start = if let Ok(mut st) = ctx.update_state.lock() {
+                if matches!(*st, UpdateUiState::Checking | UpdateUiState::Downloading) {
+                    false
+                } else {
+                    *st = UpdateUiState::Checking;
+                    true
+                }
+            } else {
+                false
+            };
+            if can_start {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                let state_arc = Arc::clone(&ctx.update_state);
+                let hwnd_addr = hwnd as isize;
+                ctx.rt_handle.spawn(async move {
+                    let next = match updater::check_for_updates().await {
+                        Ok(UpdateCheckResult::UpToDate { .. }) => UpdateUiState::UpToDate,
+                        Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                            UpdateUiState::Available(info)
+                        }
+                        Err(err) => UpdateUiState::Error(err.to_string()),
+                    };
+                    if let Ok(mut st) = state_arc.lock() {
+                        *st = next;
+                    }
+                    if ACTIVE_POPUP_HWND.load(Ordering::SeqCst) == hwnd_addr {
+                        PostMessageW(hwnd_addr as HWND, WM_UPDATE_RESULT, 0, 0);
+                    }
+                });
+            }
+        }
+        HitAction::InstallUpdate => {
+            let maybe_release = if let Ok(mut st) = ctx.update_state.lock() {
+                if let UpdateUiState::Available(info) = st.clone() {
+                    *st = UpdateUiState::Downloading;
+                    Some(info)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(release) = maybe_release {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                let state_arc = Arc::clone(&ctx.update_state);
+                let hwnd_addr = hwnd as isize;
+                let tray_addr = ctx.tray_hwnd as isize;
+                ctx.rt_handle.spawn(async move {
+                    match updater::download_and_install_update(&release).await {
+                        Ok(()) => {
+                            PostMessageW(tray_addr as HWND, WM_CLOSE, 0, 0);
+                        }
+                        Err(err) => {
+                            if let Ok(mut st) = state_arc.lock() {
+                                *st = UpdateUiState::Error(err.to_string());
+                            }
+                            if ACTIVE_POPUP_HWND.load(Ordering::SeqCst) == hwnd_addr {
+                                PostMessageW(hwnd_addr as HWND, WM_UPDATE_RESULT, 0, 0);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_SETCURSOR => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PopupContext;
+            if !ptr.is_null() && (*ptr).hovered.is_some() {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupContext;
+            if !ptr.is_null() {
+                let ctx = &mut *ptr;
+                if !ctx.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    ctx.tracking_mouse = true;
+                }
+                let (x, y) = point_from_lparam(lparam);
+                let next_hover = hit_test(&ctx.hit_regions, x, y);
+                if next_hover != ctx.hovered {
+                    ctx.hovered = next_hover;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE_MSG => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupContext;
+            if !ptr.is_null() {
+                let ctx = &mut *ptr;
+                ctx.tracking_mouse = false;
+                if ctx.hovered.is_some() || ctx.pressed.is_some() {
+                    ctx.hovered = None;
+                    ctx.pressed = None;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupContext;
+            if !ptr.is_null() {
+                let ctx = &mut *ptr;
+                let (x, y) = point_from_lparam(lparam);
+                let hit = hit_test(&ctx.hit_regions, x, y);
+                if hit != ctx.pressed {
+                    ctx.pressed = hit;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupContext;
+            if !ptr.is_null() {
+                let ctx = &mut *ptr;
+                let (x, y) = point_from_lparam(lparam);
+                let hit = hit_test(&ctx.hit_regions, x, y);
+                let was_pressed = ctx.pressed.take();
+                if was_pressed.is_some() && hit == was_pressed {
+                    if let Some(action) = hit {
+                        handle_action(hwnd, ctx, action);
+                    }
+                } else {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+            let hdc = BeginPaint(hwnd, &mut ps);
+
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupContext;
+            if !ptr.is_null() {
+                let ctx = &mut *ptr;
+                let w = scale_px(BASE_CLIENT_W, ctx.dpi_scale);
+                let h = scale_px(
+                    logical_client_height(ctx.view, ctx.log_expanded),
+                    ctx.dpi_scale,
+                );
+
+                // Doble buffer offscreen: cero flicker y antialiasing GDI+ limpio
+                let mem_dc = CreateCompatibleDC(hdc);
+                let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+                let old_bmp = SelectObject(mem_dc, mem_bmp as _);
+
+                let snap = ctx.engine.snapshot();
+                let now_ms = unix_now_ms();
+                let banner = ctx
+                    .pairing_banner
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|(_, until)| now_ms < *until)
+                    .map(|(msg, _)| msg);
+                let rescan_fb = ctx
+                    .rescan_feedback
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|(_, _, until)| now_ms < *until)
+                    .map(|(msg, ok, _)| (msg, ok));
+                let upd = ctx
+                    .update_state
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or(UpdateUiState::Idle);
+
+                let scene = SceneData {
+                    view: ctx.view,
+                    model: &ctx.model,
+                    lcu_connected: snap.lcu_connected,
+                    phase_label: phase_label_es_popup(&snap.phase),
+                    devices: &ctx.visible_devices,
+                    recent_activity: &ctx.recent_activity,
+                    log_expanded: ctx.log_expanded,
+                    rescan_busy: ctx.rescan_busy,
+                    rescan_feedback: rescan_fb,
+                    pairing_banner: banner,
+                    autostart_on: autostart::is_autostart_enabled(),
+                    update_state: &upd,
+                    hovered: ctx.hovered,
+                    pressed: ctx.pressed,
+                    logo_icon: ctx.logo_icon,
+                    now_ms,
+                    scale: ctx.dpi_scale,
+                };
+
+                ctx.hit_regions = render_scene(mem_dc, w, h, &scene);
+                BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(mem_bmp as _);
+                DeleteDC(mem_dc);
+            }
+
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_UPDATE_RESULT | WM_POPUP_REFRESH => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupContext;
+            if !ptr.is_null() {
+                let ctx = &mut *ptr;
+                if msg == WM_POPUP_REFRESH {
+                    ctx.visible_devices = ctx.auth.list_devices();
+                    ctx.recent_activity = ctx.engine.recent_activity();
+                    if wparam == 1 {
+                        ctx.view = PopupView::Status;
+                        ctx.hovered = None;
+                        ctx.pressed = None;
+                        sync_window_size(hwnd, ctx);
+                    } else if ctx.view == PopupView::Status && ctx.visible_devices.is_empty() {
+                        refresh_qr_challenge(ctx);
+                        ctx.view = PopupView::Qr;
+                        ctx.hovered = None;
+                        ctx.pressed = None;
+                        sync_window_size(hwnd, ctx);
+                    }
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_RESCAN_RESULT => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupContext;
+            if !ptr.is_null() {
+                let ctx = &mut *ptr;
+                ctx.rescan_busy = false;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_REFRESH_ID {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PopupContext;
+                if !ptr.is_null() {
+                    let ctx = &*ptr;
+                    if ctx.view == PopupView::Qr {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    } else if ctx.view == PopupView::Status {
+                        let now = unix_now_ms();
+                        let mut dirty = false;
+                        if let Ok(mut b) = ctx.pairing_banner.lock() {
+                            if b.as_ref().map(|(_, u)| now >= *u).unwrap_or(false) {
+                                *b = None;
+                                dirty = true;
+                            }
+                        }
+                        if let Ok(mut fb) = ctx.rescan_feedback.lock() {
+                            if fb.as_ref().map(|(_, _, u)| now >= *u).unwrap_or(false) {
+                                *fb = None;
+                                dirty = true;
+                            }
+                        }
+                        if dirty {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, TIMER_REFRESH_ID);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PopupContext;
+            if !ptr.is_null() {
+                (*ptr).popup_shutdown.notify_waiters();
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            ACTIVE_POPUP_HWND.store(0, Ordering::SeqCst);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupContext;
+            if !ptr.is_null() {
+                if !(*ptr).logo_icon.is_null() {
+                    DestroyIcon((*ptr).logo_icon);
+                }
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn render_scene(hdc: *mut c_void, width: i32, height: i32, s: &SceneData<'_>) -> Vec<HitRegion> {
+    let mut hits = Vec::with_capacity(12);
+    let Some(gp) = GpCanvas::from_hdc(hdc) else {
+        return hits;
+    };
+
+    SetBkMode(hdc, TRANSPARENT as i32);
+    gp.fill_rect(0.0, 0.0, width as f32, height as f32, C_BG);
+
+    render_header(hdc, &gp, s, &mut hits);
+
+    match s.view {
+        PopupView::Status => render_status_view(hdc, &gp, s, &mut hits),
+        PopupView::Qr => render_qr_view(hdc, &gp, s, &mut hits),
+        PopupView::Settings => render_settings_view(hdc, &gp, s, &mut hits),
+    }
+
+    hits
+}
+
+unsafe fn render_header(
+    hdc: *mut c_void,
+    gp: &GpCanvas,
+    s: &SceneData<'_>,
+    hits: &mut Vec<HitRegion>,
+) {
+    let sc = s.scale;
+    let icon_sz = scale_px(24, sc);
+    let icon_x = scale_px(20, sc);
+    let icon_y = scale_px(16, sc);
+
+    if !s.logo_icon.is_null() {
+        DrawIconEx(
+            hdc,
+            icon_x,
+            icon_y,
+            s.logo_icon,
+            icon_sz,
+            icon_sz,
+            0,
+            std::ptr::null_mut(),
+            DI_NORMAL,
+        );
+    } else {
+        gp.fill_ellipse(
+            icon_x as f32,
+            icon_y as f32,
+            icon_sz as f32,
+            icon_sz as f32,
+            C_PRIMARY,
+        );
+    }
+
+    let title = match s.view {
+        PopupView::Status => "Lamb",
+        PopupView::Qr => "Vincular Wolf",
+        PopupView::Settings => "Ajustes",
+    };
+
+    let title_font = create_ui_font(scale_px(16, sc), FW_SEMIBOLD as i32, "Segoe UI");
+    let old_font = SelectObject(hdc, title_font as _);
+    SetTextColor(hdc, to_colorref(C_INK));
+
+    // Medir el ancho real del título para evitar que la píldora de versión toque la última letra.
+    const DT_CALCRECT: u32 = 0x0400;
+    let title_wide = to_wide(title);
+    let mut calc_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    DrawTextW(
+        hdc,
+        title_wide.as_ptr(),
+        (title_wide.len() - 1) as i32,
+        &mut calc_rect,
+        DT_CALCRECT | DT_SINGLELINE,
+    );
+    let measured_title_w = (calc_rect.right - calc_rect.left).max(0);
+    let title_left_px = scale_px(52, sc);
+    let title_right_px = title_left_px + measured_title_w + scale_px(4, sc);
+    draw_text_left(
+        hdc,
+        title,
+        title_left_px,
+        scale_px(14, sc),
+        title_right_px,
+        scale_px(42, sc),
+    );
+    DeleteObject(title_font as _);
+
+    // Badge discreto de versión con separación fija de 10 px tras el borde real del título
+    let badge_left_px = title_left_px + measured_title_w + scale_px(10, sc);
+    let badge_w_px = scale_px(44, sc);
+    gp.fill_round_rect(
+        badge_left_px as f32,
+        scale_f(19.0, sc),
+        badge_w_px as f32,
+        scale_f(18.0, sc),
+        scale_f(9.0, sc),
+        C_VERSION_BG,
+    );
+    let ver_font = create_ui_font(scale_px(11, sc), FW_NORMAL as i32, "Segoe UI");
+    SelectObject(hdc, ver_font as _);
+    SetTextColor(hdc, to_colorref(C_MUTED));
+    let ver = format!("v{}", updater::CURRENT_VERSION);
+    draw_text_center(
+        hdc,
+        &ver,
+        badge_left_px,
+        scale_px(18, sc),
+        badge_left_px + badge_w_px,
+        scale_px(38, sc),
+    );
+    SelectObject(hdc, old_font);
+    DeleteObject(ver_font as _);
+
+    // Botón derecho del header
+    let btn_label = match s.view {
+        PopupView::Settings => "← Volver",
+        PopupView::Qr if !s.devices.is_empty() => "← Volver",
+        _ => "Ajustes",
+    };
+    draw_button(
+        hdc,
+        gp,
+        s,
+        hits,
+        HitAction::ToggleSettings,
+        282,
+        13,
+        78,
+        30,
+        btn_label,
+        BtnStyle::Secondary,
+        12,
+        9.0,
+    );
+
+    // Línea divisoria sutil bajo el header
+    gp.draw_line(
+        0.0,
+        scale_f(56.0, sc),
+        scale_f(BASE_CLIENT_W as f32, sc),
+        scale_f(56.0, sc),
+        C_DIVIDER,
+        1.0,
+    );
+}
+
+unsafe fn render_status_view(
+    hdc: *mut c_void,
+    gp: &GpCanvas,
+    s: &SceneData<'_>,
+    hits: &mut Vec<HitRegion>,
+) {
+    let sc = s.scale;
+    let margin = 20;
+    let card_w = BASE_CLIENT_W - margin * 2; // 340
+    let pad = 16;
+
+    // Banner opcional de vinculación reciente
+    let mut y = 72;
+    if let Some(ref banner) = s.pairing_banner {
+        gp.fill_and_stroke_round_rect(
+            scale_f(margin as f32, sc),
+            scale_f(y as f32, sc),
+            scale_f(card_w as f32, sc),
+            scale_f(32.0, sc),
+            scale_f(10.0, sc),
+            C_OK_HALO,
+            C_OK,
+            1.0,
+        );
+        let f = create_ui_font(scale_px(12, sc), FW_MEDIUM as i32, "Segoe UI");
+        let old = SelectObject(hdc, f as _);
+        SetTextColor(hdc, to_colorref(C_OK_TEXT));
+        draw_text_center(hdc, banner, scale_px(margin, sc), scale_px(y, sc), scale_px(margin + card_w, sc), scale_px(y + 32, sc));
+        SelectObject(hdc, old);
+        DeleteObject(f as _);
+        y += 42;
+    }
+
+    // Tarjeta 1: Cliente de League of Legends
+    let lol_h = if s.lcu_connected { 74 } else { 98 };
+    draw_card(gp, margin, y, card_w, lol_h, C_SURFACE, C_BORDER, sc);
+
+    let title_font = create_ui_font(scale_px(13, sc), FW_SEMIBOLD as i32, "Segoe UI");
+    let body_font = create_ui_font(scale_px(12, sc), FW_NORMAL as i32, "Segoe UI");
+    let medium_font = create_ui_font(scale_px(13, sc), FW_MEDIUM as i32, "Segoe UI");
+
+    if s.lcu_connected {
+        draw_status_dot(gp, margin + pad + 1, y + 20, 14, C_OK, C_OK_HALO, sc);
+        let old = SelectObject(hdc, title_font as _);
+        SetTextColor(hdc, to_colorref(C_INK));
+        draw_text_left(
+            hdc,
+            "League of Legends conectado",
+            scale_px(margin + pad + 22, sc),
+            scale_px(y + 15, sc),
+            scale_px(margin + card_w - pad, sc),
+            scale_px(y + 37, sc),
+        );
+        SelectObject(hdc, body_font as _);
+        SetTextColor(hdc, to_colorref(C_MUTED));
+        let phase_line = format!("Fase actual: {}", s.phase_label);
+        draw_text_left(
+            hdc,
+            &phase_line,
+            scale_px(margin + pad + 22, sc),
+            scale_px(y + 39, sc),
+            scale_px(margin + card_w - pad, sc),
+            scale_px(y + 59, sc),
+        );
+        SelectObject(hdc, old);
+    } else {
+        draw_status_dot(gp, margin + pad + 1, y + 20, 14, C_IDLE_DOT, C_IDLE_HALO, sc);
+        let old = SelectObject(hdc, title_font as _);
+        SetTextColor(hdc, to_colorref(C_INK));
+        draw_text_ellipsis(
+            hdc,
+            "Cliente de LoL no detectado — en espera",
+            scale_px(margin + pad + 22, sc),
+            scale_px(y + 15, sc),
+            scale_px(margin + card_w - pad, sc),
+            scale_px(y + 37, sc),
+        );
+        SelectObject(hdc, old);
+
+        let btn_label = if s.rescan_busy {
+            "Buscando…"
+        } else {
+            "Buscar cliente"
+        };
+        draw_button(
+            hdc,
+            gp,
+            s,
+            hits,
+            HitAction::RescanLol,
+            margin + pad,
+            y + 50,
+            128,
+            32,
+            btn_label,
+            BtnStyle::Secondary,
+            12,
+            10.0,
+        );
+
+        if let Some((ref msg, ok)) = s.rescan_feedback {
+            let old = SelectObject(hdc, body_font as _);
+            SetTextColor(hdc, to_colorref(if ok { C_OK_TEXT } else { C_MUTED }));
+            draw_text_left(
+                hdc,
+                msg,
+                scale_px(margin + pad + 138, sc),
+                scale_px(y + 50, sc),
+                scale_px(margin + card_w - pad, sc),
+                scale_px(y + 82, sc),
+            );
+            SelectObject(hdc, old);
+        }
+    }
+
+    y += lol_h + 14;
+
+    // Tarjeta 2: Dispositivos vinculados (alto compacto ajustado a la lista)
+    let dev_count = s.devices.len();
+    let shown = dev_count.clamp(1, MAX_VISIBLE_DEVICES) as i32;
+    let extra_h = if dev_count > MAX_VISIBLE_DEVICES { 20 } else { 0 };
+    let dev_h = 44 + shown * 38 + 6 + extra_h;
+    draw_card(gp, margin, y, card_w, dev_h, C_SURFACE, C_BORDER, sc);
+
+    let old = SelectObject(hdc, title_font as _);
+    SetTextColor(hdc, to_colorref(C_MUTED));
+    let dev_header = if dev_count == 1 {
+        "Dispositivo vinculado"
+    } else {
+        "Dispositivos vinculados"
+    };
+    draw_text_left(
+        hdc,
+        dev_header,
+        scale_px(margin + pad, sc),
+        scale_px(y + 12, sc),
+        scale_px(margin + card_w - pad - 40, sc),
+        scale_px(y + 32, sc),
+    );
+    let count_str = format!("{dev_count}");
+    draw_text_right(
+        hdc,
+        &count_str,
+        scale_px(margin + card_w - pad - 36, sc),
+        scale_px(y + 12, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(y + 32, sc),
+    );
+    SelectObject(hdc, old);
+
+    gp.draw_line(
+        scale_f((margin + pad) as f32, sc),
+        scale_f((y + 38) as f32, sc),
+        scale_f((margin + card_w - pad) as f32, sc),
+        scale_f((y + 38) as f32, sc),
+        C_DIVIDER,
+        1.0,
+    );
+
+    for (i, dev) in s.devices.iter().take(MAX_VISIBLE_DEVICES).enumerate() {
+        let row_y = y + 44 + (i as i32) * 38;
+        draw_status_dot(gp, margin + pad, row_y + 13, 10, C_OK, C_OK_HALO, sc);
+
+        let old = SelectObject(hdc, medium_font as _);
+        SetTextColor(hdc, to_colorref(C_INK));
+        draw_text_ellipsis(
+            hdc,
+            &dev.name,
+            scale_px(margin + pad + 18, sc),
+            scale_px(row_y + 4, sc),
+            scale_px(margin + card_w - pad - 94, sc),
+            scale_px(row_y + 32, sc),
+        );
+        SelectObject(hdc, old);
+
+        draw_button(
+            hdc,
+            gp,
+            s,
+            hits,
+            HitAction::Unpair(i),
+            margin + card_w - pad - 86,
+            row_y + 5,
+            86,
+            26,
+            "Desvincular",
+            BtnStyle::Danger,
+            12,
+            8.0,
+        );
+    }
+
+    if dev_count > MAX_VISIBLE_DEVICES {
+        let old = SelectObject(hdc, body_font as _);
+        SetTextColor(hdc, to_colorref(C_SUBTLE));
+        let extra = format!("+{} dispositivo(s) más", dev_count - MAX_VISIBLE_DEVICES);
+        draw_text_left(
+            hdc,
+            &extra,
+            scale_px(margin + pad, sc),
+            scale_px(y + dev_h - 24, sc),
+            scale_px(margin + card_w - pad, sc),
+            scale_px(y + dev_h - 6, sc),
+        );
+        SelectObject(hdc, old);
+    }
+
+    // Pie alineado consistentemente al fondo de la ventana (380x520)
+    let footer_y = 408;
+    if dev_count >= 2 {
+        draw_button(
+            hdc,
+            gp,
+            s,
+            hits,
+            HitAction::PairAnother,
+            margin,
+            footer_y,
+            220,
+            40,
+            "Vincular otro dispositivo",
+            BtnStyle::Primary,
+            13,
+            11.0,
+        );
+        draw_button(
+            hdc,
+            gp,
+            s,
+            hits,
+            HitAction::RevokeAll,
+            margin + 228,
+            footer_y,
+            112,
+            40,
+            "Revocar todos",
+            BtnStyle::Danger,
+            12,
+            11.0,
+        );
+    } else {
+        draw_button(
+            hdc,
+            gp,
+            s,
+            hits,
+            HitAction::PairAnother,
+            margin,
+            footer_y,
+            card_w,
+            40,
+            "Vincular otro dispositivo",
+            BtnStyle::Primary,
+            13,
+            11.0,
+        );
+    }
+
+    let log_y = 458;
+    let log_count = s.recent_activity.len();
+    let log_label = if s.log_expanded {
+        "▾  Últimos movimientos".to_string()
+    } else if log_count > 0 {
+        format!("▸  Últimos movimientos ({log_count})")
+    } else {
+        "▸  Últimos movimientos".to_string()
+    };
+    draw_button_left(
+        hdc,
+        gp,
+        s,
+        hits,
+        HitAction::ToggleLog,
+        margin,
+        log_y,
+        card_w,
+        36,
+        &log_label,
+        BtnStyle::Ghost,
+        12,
+        10.0,
+    );
+
+    if s.log_expanded {
+        let box_y = 504;
+        let box_h = 136;
+        draw_card(gp, margin, box_y, card_w, box_h, C_LOG_SURFACE, C_BORDER, sc);
+        let mono_font = create_ui_font(scale_px(11, sc), FW_NORMAL as i32, "Consolas");
+        let old = SelectObject(hdc, mono_font as _);
+        if s.recent_activity.is_empty() {
+            SetTextColor(hdc, to_colorref(C_SUBTLE));
+            draw_text_left(
+                hdc,
+                "Sin movimientos recientes.",
+                scale_px(margin + 14, sc),
+                scale_px(box_y + 12, sc),
+                scale_px(margin + card_w - 14, sc),
+                scale_px(box_y + 32, sc),
+            );
+        } else {
+            for (i, entry) in s.recent_activity.iter().take(MAX_VISIBLE_LOG_ROWS).enumerate() {
+                let ry = box_y + 10 + (i as i32) * 19;
+                let color = match entry.outcome {
+                    ActivityOutcome::Ok => C_INK,
+                    ActivityOutcome::Fail => C_DANGER_INK,
+                    ActivityOutcome::Info => C_MUTED,
+                };
+                SetTextColor(hdc, to_colorref(color));
+                draw_text_ellipsis(
+                    hdc,
+                    &entry.format_line(),
+                    scale_px(margin + 12, sc),
+                    scale_px(ry, sc),
+                    scale_px(margin + card_w - 12, sc),
+                    scale_px(ry + 18, sc),
+                );
+            }
+        }
+        SelectObject(hdc, old);
+        DeleteObject(mono_font as _);
+    }
+
+    DeleteObject(title_font as _);
+    DeleteObject(body_font as _);
+    DeleteObject(medium_font as _);
+}
+
+unsafe fn render_qr_view(
+    hdc: *mut c_void,
+    gp: &GpCanvas,
+    s: &SceneData<'_>,
+    hits: &mut Vec<HitRegion>,
+) {
+    let sc = s.scale;
+    let margin = 20;
+    let card_w = BASE_CLIENT_W - margin * 2;
+
+    // Contenedor QR blanco centrado y limpio
+    let qr_box = 224;
+    let qr_x = (BASE_CLIENT_W - qr_box) / 2;
+    let qr_y = 74;
+    draw_card(gp, qr_x, qr_y, qr_box, qr_box, C_WHITE, C_BORDER, sc);
+
+    if let Ok((width, modules)) = s.model.qr_matrix() {
+        let inner_max = scale_px(qr_box - 28, sc);
+        let module_px = (inner_max / width as i32).max(2);
+        let draw_size = module_px * width as i32;
+        let ox = scale_px(qr_x, sc) + (scale_px(qr_box, sc) - draw_size) / 2;
+        let oy = scale_px(qr_y, sc) + (scale_px(qr_box, sc) - draw_size) / 2;
+
+        for my in 0..width {
+            for mx in 0..width {
+                if modules[my * width + mx] {
+                    gp.fill_rect(
+                        (ox + mx as i32 * module_px) as f32,
+                        (oy + my as i32 * module_px) as f32,
+                        module_px as f32,
+                        module_px as f32,
+                        C_INK,
+                    );
+                }
+            }
+        }
+    }
+
+    // PIN nítido con espaciado amplio
+    let pin_font = create_ui_font(scale_px(30, sc), FW_NORMAL as i32, "Segoe UI");
+    let old = SelectObject(hdc, pin_font as _);
+    SetTextColor(hdc, to_colorref(C_INK));
+    draw_text_center(
+        hdc,
+        &s.model.formatted_pin(),
+        scale_px(margin, sc),
+        scale_px(308, sc),
+        scale_px(margin + card_w, sc),
+        scale_px(346, sc),
+    );
+    DeleteObject(pin_font as _);
+
+    // Metadata condensada
+    let meta_font = create_ui_font(scale_px(12, sc), FW_NORMAL as i32, "Segoe UI");
+    SelectObject(hdc, meta_font as _);
+    if s.model.is_copied_visible(s.now_ms) {
+        SetTextColor(hdc, to_colorref(C_OK_TEXT));
+        draw_text_center(
+            hdc,
+            "¡Enlace copiado al portapapeles!",
+            scale_px(margin, sc),
+            scale_px(348, sc),
+            scale_px(margin + card_w, sc),
+            scale_px(370, sc),
+        );
+    } else {
+        let (meta_text, expired) = s.model.condensed_meta(s.now_ms);
+        SetTextColor(hdc, to_colorref(if expired { C_DANGER_INK } else { C_MUTED }));
+        draw_text_center(
+            hdc,
+            &meta_text,
+            scale_px(margin, sc),
+            scale_px(348, sc),
+            scale_px(margin + card_w, sc),
+            scale_px(370, sc),
+        );
+    }
+    DeleteObject(meta_font as _);
+
+    // Selector de interfaz LAN (solo si hay más de una)
+    if s.model.interfaces.len() > 1 {
+        draw_button(
+            hdc,
+            gp,
+            s,
+            hits,
+            HitAction::SwitchIp,
+            90,
+            378,
+            200,
+            28,
+            "Cambiar IP de red LAN",
+            BtnStyle::Ghost,
+            12,
+            9.0,
+        );
+    }
+
+    // Acciones principales alineadas al pie
+    draw_button(
+        hdc,
+        gp,
+        s,
+        hits,
+        HitAction::CopyLink,
+        margin,
+        420,
+        164,
+        40,
+        "Copiar enlace",
+        BtnStyle::Primary,
+        13,
+        11.0,
+    );
+    draw_button(
+        hdc,
+        gp,
+        s,
+        hits,
+        HitAction::NewCode,
+        margin + 176,
+        420,
+        164,
+        40,
+        "Nuevo código",
+        BtnStyle::Secondary,
+        13,
+        11.0,
+    );
+
+    // Ayuda rápida de Firewall
+    let hint_font = create_ui_font(scale_px(11, sc), FW_NORMAL as i32, "Segoe UI");
+    SelectObject(hdc, hint_font as _);
+    SetTextColor(hdc, to_colorref(C_SUBTLE));
+    draw_text_center(
+        hdc,
+        "¿No carga? Verificá mismo Wi-Fi y permiso de Firewall.",
+        scale_px(margin, sc),
+        scale_px(474, sc),
+        scale_px(margin + card_w, sc),
+        scale_px(498, sc),
+    );
+    SelectObject(hdc, old);
+    DeleteObject(hint_font as _);
+}
+
+unsafe fn render_settings_view(
+    hdc: *mut c_void,
+    gp: &GpCanvas,
+    s: &SceneData<'_>,
+    hits: &mut Vec<HitRegion>,
+) {
+    let sc = s.scale;
+    let margin = 20;
+    let card_w = BASE_CLIENT_W - margin * 2;
+    let pad = 16;
+
+    let section_font = create_ui_font(scale_px(13, sc), FW_SEMIBOLD as i32, "Segoe UI");
+    let row_title_font = create_ui_font(scale_px(13, sc), FW_MEDIUM as i32, "Segoe UI");
+    let body_font = create_ui_font(scale_px(12, sc), FW_NORMAL as i32, "Segoe UI");
+
+    // Tarjeta 1: Sistema (fila limpia con switch visual a la derecha)
+    let sys_y = 72;
+    let sys_h = 98;
+    draw_card(gp, margin, sys_y, card_w, sys_h, C_SURFACE, C_BORDER, sc);
+
+    let old = SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, to_colorref(C_MUTED));
+    draw_text_left(
+        hdc,
+        "Sistema",
+        scale_px(margin + pad, sc),
+        scale_px(sys_y + 12, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(sys_y + 30, sc),
+    );
+
+    SelectObject(hdc, row_title_font as _);
+    SetTextColor(hdc, to_colorref(C_INK));
+    draw_text_left(
+        hdc,
+        "Iniciar con Windows",
+        scale_px(margin + pad, sc),
+        scale_px(sys_y + 42, sc),
+        scale_px(margin + card_w - pad - 58, sc),
+        scale_px(sys_y + 62, sc),
+    );
+
+    SelectObject(hdc, body_font as _);
+    SetTextColor(hdc, to_colorref(C_MUTED));
+    draw_text_wrap(
+        hdc,
+        "Abrir en bandeja al iniciar Windows",
+        scale_px(margin + pad, sc),
+        scale_px(sys_y + 62, sc),
+        scale_px(margin + card_w - pad - 58, sc),
+        scale_px(sys_y + 92, sc),
+    );
+
+    // Toggle / Switch redondeado antialiasado
+    let sw_x = margin + card_w - pad - 44;
+    let sw_y = sys_y + 54;
+    let sw_hovered = s.hovered == Some(HitAction::ToggleAutostart);
+    let track_color = if s.autostart_on {
+        if sw_hovered { C_PRIMARY_HOVER } else { C_PRIMARY }
+    } else if sw_hovered {
+        C_SWITCH_OFF_HOVER
+    } else {
+        C_SWITCH_OFF
+    };
+    gp.fill_round_rect(
+        scale_f(sw_x as f32, sc),
+        scale_f(sw_y as f32, sc),
+        scale_f(44.0, sc),
+        scale_f(24.0, sc),
+        scale_f(12.0, sc),
+        track_color,
+    );
+    let thumb_x = if s.autostart_on { sw_x + 23 } else { sw_x + 3 };
+    gp.fill_ellipse(
+        scale_f(thumb_x as f32, sc),
+        scale_f((sw_y + 3) as f32, sc),
+        scale_f(18.0, sc),
+        scale_f(18.0, sc),
+        C_WHITE,
+    );
+    hits.push(HitRegion {
+        action: HitAction::ToggleAutostart,
+        rect: RECT {
+            left: scale_px(margin + pad, sc),
+            top: scale_px(sys_y + 38, sc),
+            right: scale_px(margin + card_w - pad, sc),
+            bottom: scale_px(sys_y + sys_h - 8, sc),
+        },
+    });
+
+    // Tarjeta 2: Actualizaciones (alto ajustado al contenido sin espacio vacío muerto)
+    let upd_y = sys_y + sys_h + 14;
+    let show_install = matches!(
+        s.update_state,
+        UpdateUiState::Available(_) | UpdateUiState::Downloading
+    );
+    let upd_h = if show_install { 206 } else { 158 };
+    draw_card(gp, margin, upd_y, card_w, upd_h, C_SURFACE, C_BORDER, sc);
+
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, to_colorref(C_MUTED));
+    draw_text_left(
+        hdc,
+        "Actualizaciones",
+        scale_px(margin + pad, sc),
+        scale_px(upd_y + 12, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(upd_y + 32, sc),
+    );
+
+    SelectObject(hdc, row_title_font as _);
+    SetTextColor(hdc, to_colorref(C_INK));
+    let installed = format!("Versión instalada: v{}", updater::CURRENT_VERSION);
+    draw_text_left(
+        hdc,
+        &installed,
+        scale_px(margin + pad, sc),
+        scale_px(upd_y + 40, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(upd_y + 60, sc),
+    );
+
+    let (status_text, status_color) = match s.update_state {
+        UpdateUiState::Idle => (
+            "Comprobación manual desde GitHub Releases.".to_string(),
+            C_MUTED,
+        ),
+        UpdateUiState::Checking => (
+            "Consultando el último release disponible…".to_string(),
+            C_MUTED,
+        ),
+        UpdateUiState::UpToDate => (
+            format!("Estás al día (v{}).", updater::CURRENT_VERSION),
+            C_OK_TEXT,
+        ),
+        UpdateUiState::Available(info) => (
+            format!("Nueva versión disponible: v{}", info.version),
+            C_INK,
+        ),
+        UpdateUiState::Downloading => (
+            "Descargando e instalando actualización…".to_string(),
+            C_INK,
+        ),
+        UpdateUiState::Error(msg) => (msg.clone(), C_DANGER_INK),
+    };
+
+    SelectObject(hdc, body_font as _);
+    SetTextColor(hdc, to_colorref(status_color));
+    draw_text_wrap(
+        hdc,
+        &status_text,
+        scale_px(margin + pad, sc),
+        scale_px(upd_y + 63, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(upd_y + 98, sc),
+    );
+
+    let check_label = if matches!(s.update_state, UpdateUiState::Checking) {
+        "Buscando…"
+    } else {
+        "Buscar actualizaciones"
+    };
+    draw_button(
+        hdc,
+        gp,
+        s,
+        hits,
+        HitAction::CheckUpdate,
+        margin + pad,
+        upd_y + 104,
+        card_w - pad * 2,
+        38,
+        check_label,
+        BtnStyle::Secondary,
+        13,
+        11.0,
+    );
+
+    if show_install {
+        let install_label = match s.update_state {
+            UpdateUiState::Available(info) => format!("Actualizar a v{}", info.version),
+            UpdateUiState::Downloading => "Instalando…".to_string(),
+            _ => "Actualizar".to_string(),
+        };
+        draw_button(
+            hdc,
+            gp,
+            s,
+            hits,
+            HitAction::InstallUpdate,
+            margin + pad,
+            upd_y + 152,
+            card_w - pad * 2,
+            38,
+            &install_label,
+            BtnStyle::Primary,
+            13,
+            11.0,
+        );
+    }
+
+    // Pie discreto y equilibrado
+    SelectObject(hdc, body_font as _);
+    SetTextColor(hdc, to_colorref(C_SUBTLE));
+    draw_text_center(
+        hdc,
+        "kindred-link · 100 % LAN · Sin telemetría",
+        scale_px(margin, sc),
+        scale_px(476, sc),
+        scale_px(margin + card_w, sc),
+        scale_px(498, sc),
+    );
+
+    SelectObject(hdc, old);
+    DeleteObject(section_font as _);
+    DeleteObject(row_title_font as _);
+    DeleteObject(body_font as _);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_card(
+    gp: &GpCanvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    fill: u32,
+    border: u32,
+    sc: f32,
+) {
+    gp.fill_and_stroke_round_rect(
+        scale_f(x as f32, sc),
+        scale_f(y as f32, sc),
+        scale_f(w as f32, sc),
+        scale_f(h as f32, sc),
+        scale_f(14.0, sc),
+        fill,
+        border,
+        1.0,
+    );
+}
+
+fn draw_status_dot(
+    gp: &GpCanvas,
+    x: i32,
+    y: i32,
+    halo_size: i32,
+    core_color: u32,
+    halo_color: u32,
+    sc: f32,
+) {
+    gp.fill_ellipse(
+        scale_f(x as f32, sc),
+        scale_f(y as f32, sc),
+        scale_f(halo_size as f32, sc),
+        scale_f(halo_size as f32, sc),
+        halo_color,
+    );
+    let inset = (halo_size as f32 * 0.23).max(2.0);
+    let core = halo_size as f32 - inset * 2.0;
+    gp.fill_ellipse(
+        scale_f(x as f32 + inset, sc),
+        scale_f(y as f32 + inset, sc),
+        scale_f(core, sc),
+        scale_f(core, sc),
+        core_color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_button(
+    hdc: *mut c_void,
+    gp: &GpCanvas,
+    s: &SceneData<'_>,
+    hits: &mut Vec<HitRegion>,
+    action: HitAction,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    style: BtnStyle,
+    font_size: i32,
+    radius: f32,
+) {
+    draw_button_inner(
+        hdc, gp, s, hits, action, x, y, w, h, label, style, font_size, radius, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_button_left(
+    hdc: *mut c_void,
+    gp: &GpCanvas,
+    s: &SceneData<'_>,
+    hits: &mut Vec<HitRegion>,
+    action: HitAction,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    style: BtnStyle,
+    font_size: i32,
+    radius: f32,
+) {
+    draw_button_inner(
+        hdc, gp, s, hits, action, x, y, w, h, label, style, font_size, radius, true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_button_inner(
+    hdc: *mut c_void,
+    gp: &GpCanvas,
+    s: &SceneData<'_>,
+    hits: &mut Vec<HitRegion>,
+    action: HitAction,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    style: BtnStyle,
+    font_size: i32,
+    radius: f32,
+    align_left: bool,
+) {
+    let sc = s.scale;
+    let is_hovered = s.hovered == Some(action);
+    let is_pressed = s.pressed == Some(action);
+
+    let (fill, border, text_color) = match style {
+        BtnStyle::Primary => {
+            let bg = if is_pressed {
+                C_PRIMARY_PRESS
+            } else if is_hovered {
+                C_PRIMARY_HOVER
+            } else {
+                C_PRIMARY
+            };
+            (bg, bg, C_WHITE)
+        }
+        BtnStyle::Secondary => {
+            let bg = if is_pressed {
+                C_SEC_PRESS
+            } else if is_hovered {
+                C_SEC_HOVER
+            } else {
+                C_SURFACE
+            };
+            (bg, C_SEC_BORDER, C_INK)
+        }
+        BtnStyle::Danger => {
+            let bg = if is_pressed {
+                C_DANGER_PRESS
+            } else if is_hovered {
+                C_DANGER_HOVER
+            } else {
+                C_DANGER_BG
+            };
+            (bg, C_DANGER_BORDER, C_DANGER_INK)
+        }
+        BtnStyle::Ghost => {
+            let bg = if is_pressed {
+                C_SEC_PRESS
+            } else if is_hovered {
+                C_SEC_HOVER
+            } else {
+                C_BG
+            };
+            let brd = if is_hovered || is_pressed {
+                C_SEC_BORDER
+            } else {
+                C_BORDER
+            };
+            (bg, brd, C_MUTED)
+        }
+    };
+
+    gp.fill_and_stroke_round_rect(
+        scale_f(x as f32, sc),
+        scale_f(y as f32, sc),
+        scale_f(w as f32, sc),
+        scale_f(h as f32, sc),
+        scale_f(radius, sc),
+        fill,
+        border,
+        1.0,
+    );
+
+    let font = create_ui_font(scale_px(font_size, sc), FW_MEDIUM as i32, "Segoe UI");
+    let old = SelectObject(hdc, font as _);
+    SetTextColor(hdc, to_colorref(text_color));
+
+    let rect = RECT {
+        left: scale_px(x, sc),
+        top: scale_px(y, sc),
+        right: scale_px(x + w, sc),
+        bottom: scale_px(y + h, sc),
+    };
+    if align_left {
+        draw_text_left(hdc, label, rect.left + scale_px(12, sc), rect.top, rect.right - scale_px(10, sc), rect.bottom);
+    } else {
+        draw_text_center(hdc, label, rect.left, rect.top, rect.right, rect.bottom);
+    }
+
+    SelectObject(hdc, old);
+    DeleteObject(font as _);
+
+    hits.push(HitRegion { action, rect });
+}
+
+unsafe fn create_ui_font(height: i32, weight: i32, face: &str) -> *mut c_void {
+    let face_wide = to_wide(face);
+    CreateFontW(
+        -height,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        CLEARTYPE_QUALITY as u32,
+        0,
+        face_wide.as_ptr(),
+    )
+}
+
+unsafe fn draw_text_center(
+    hdc: *mut c_void,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
+    let wide = to_wide(text);
+    let mut rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    DrawTextW(
+        hdc,
+        wide.as_ptr(),
+        (wide.len() - 1) as i32,
+        &mut rect,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+}
+
+unsafe fn draw_text_left(
+    hdc: *mut c_void,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
+    let wide = to_wide(text);
+    let mut rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    DrawTextW(
+        hdc,
+        wide.as_ptr(),
+        (wide.len() - 1) as i32,
+        &mut rect,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+}
+
+unsafe fn draw_text_right(
+    hdc: *mut c_void,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
+    let wide = to_wide(text);
+    let mut rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    const DT_RIGHT: u32 = 0x0002;
+    DrawTextW(
+        hdc,
+        wide.as_ptr(),
+        (wide.len() - 1) as i32,
+        &mut rect,
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+    );
+}
+
+unsafe fn draw_text_ellipsis(
+    hdc: *mut c_void,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
+    let wide = to_wide(text);
+    let mut rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    DrawTextW(
+        hdc,
+        wide.as_ptr(),
+        (wide.len() - 1) as i32,
+        &mut rect,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+}
+
+unsafe fn draw_text_wrap(
+    hdc: *mut c_void,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
+    let wide = to_wide(text);
+    let mut rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    DrawTextW(
+        hdc,
+        wide.as_ptr(),
+        (wide.len() - 1) as i32,
+        &mut rect,
+        DT_LEFT | DT_WORDBREAK,
+    );
+}
+
+fn phase_label_es_popup(phase: &GameflowPhase) -> &str {
+    match phase {
+        GameflowPhase::Disconnected => "Desconectado",
+        GameflowPhase::None => "Inicio",
+        GameflowPhase::Lobby => "En lobby",
+        GameflowPhase::Matchmaking => "Buscando partida",
+        GameflowPhase::ReadyCheck => "Partida encontrada",
+        GameflowPhase::ChampSelect => "Selección de campeones",
+        GameflowPhase::InProgress => "En partida",
+        GameflowPhase::Reconnect => "Reconectar",
+        GameflowPhase::WaitingForStats => "Esperando estadísticas",
+        GameflowPhase::EndOfGame => "Fin de partida",
+        GameflowPhase::Unknown(s) => s.as_str(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::auth::PairingChallenge;
+    use crate::transport::net_ip::LanInterface;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn renders_visual_previews_when_requested() {
+        let Ok(out_dir) = std::env::var("LAMB_RENDER_PREVIEW_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(out_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let model = QrPopupModel::new(
+            vec![LanInterface {
+                name: "Ethernet".to_string(),
+                description: "Realtek PCIe".to_string(),
+                ip: Ipv4Addr::new(192, 168, 1, 15),
+                is_primary: true,
+            }],
+            None,
+            35190,
+            PairingChallenge {
+                pair_token: "PreviewToken123456".to_string(),
+                pin: "438583".to_string(),
+                expires_at_ms: 200_000,
+            },
+        );
+        let devices = vec![PublicPairedDevice {
+            id: "dev1".to_string(),
+            name: "Android · Brave".to_string(),
+            created_at_ms: 1,
+            last_seen_ms: 1,
+        }];
+        let activity = vec![
+            ActivityEntry {
+                time_hm: "18:49".into(),
+                text: "Wolf: ban Blitzcrank".into(),
+                outcome: ActivityOutcome::Ok,
+            },
+            ActivityEntry {
+                time_hm: "18:49".into(),
+                text: "Wolf: aceptar partida".into(),
+                outcome: ActivityOutcome::Ok,
+            },
+            ActivityEntry {
+                time_hm: "18:48".into(),
+                text: "Wolf: buscar partida".into(),
+                outcome: ActivityOutcome::Ok,
+            },
+            ActivityEntry {
+                time_hm: "18:47".into(),
+                text: "Conectado al cliente de LoL".into(),
+                outcome: ActivityOutcome::Info,
+            },
+            ActivityEntry {
+                time_hm: "18:45".into(),
+                text: "Dispositivo vinculado (Android · Brave)".into(),
+                outcome: ActivityOutcome::Info,
+            },
+        ];
+        let idle_upd = UpdateUiState::Idle;
+
+        let cases = [
+            ("status.png", PopupView::Status, false, false),
+            ("status_expanded.png", PopupView::Status, true, false),
+            ("qr.png", PopupView::Qr, false, false),
+            ("settings.png", PopupView::Settings, false, true),
+        ];
+
+        for (file, view, expanded, autostart_on) in cases {
+            let w = BASE_CLIENT_W;
+            let h = logical_client_height(view, expanded);
+            unsafe {
+                let screen_dc = GetDC(std::ptr::null_mut());
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+                let old_bmp = SelectObject(mem_dc, bmp as _);
+
+                let scene = SceneData {
+                    view,
+                    model: &model,
+                    lcu_connected: true,
+                    phase_label: "En lobby",
+                    devices: &devices,
+                    recent_activity: &activity,
+                    log_expanded: expanded,
+                    rescan_busy: false,
+                    rescan_feedback: None,
+                    pairing_banner: None,
+                    autostart_on,
+                    update_state: &idle_upd,
+                    hovered: None,
+                    pressed: None,
+                    logo_icon: std::ptr::null_mut(),
+                    now_ms: 81_000,
+                    scale: 1.0,
+                };
+                let _ = render_scene(mem_dc, w, h, &scene);
+                SelectObject(mem_dc, old_bmp);
+
+                crate::ui::gdiplus::save_hbitmap_as_png(bmp as _, &dir.join(file)).unwrap();
+
+                DeleteObject(bmp as _);
+                DeleteDC(mem_dc);
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+            }
+        }
+    }
+}

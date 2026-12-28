@@ -1,0 +1,23 @@
+{
+  "queueId": 480,
+  "gameMode": "SWIFTPLAY",
+  "endpoint": "/lol-lobby/v1/lobby/members/localMember/player-slots",
+  "playerSlots": [
+    {
+      "championId": 0,
+      "perks": "{\"perkIds\":[],\"perkStyle\":-1,\"perkSubStyle\":-1}",
+      "positionPreference": "MIDDLE",
+      "skinId": 0,
+      "spell1": 0,
+      "spell2": 0
+    },
+    {
+      "championId": 0,
+      "perks": "{\"perkIds\":[],\"perkStyle\":-1,\"perkSubStyle\":-1}",
+      "positionPreference": "BOTTOM",
+      "skinId": 0,
+      "spell1": 0,
+      "spell2": 0
+    }
+  ]
+}

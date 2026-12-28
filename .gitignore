@@ -1,0 +1,30 @@
+# Build artifacts
+**/target/
+wolf/node_modules/
+wolf/dist/
+wolf/.vite/
+
+# Local runtime data, caches, and credentials
+data/
+lamb/data/
+config.json
+devices.json
+portable.txt
+*.exe
+*.old
+*.local.json
+.env
+.env.*
+lockfile
+
+# Logs & OS clutter
+*.log
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+
+# Personal / local agent notes
+project_context.md
