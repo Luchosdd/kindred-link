@@ -179,4 +179,26 @@ describe('detectFeedbackEvents', () => {
     expect(detectFeedbackEvents(otherDone, ownDone, notified)).toEqual(['actionConfirmed']);
     expect(detectFeedbackEvents(ownDone, ownDone, notified)).toEqual([]);
   });
+
+  it('triggers invitationReceived once per new invitationId and stays silent on initial snapshot', () => {
+    const notified = new Set<number>();
+    const makeInvite = (invitationId: string) => ({
+      invitationId,
+      fromSummonerId: 10,
+      fromName: 'Amigo#LAS',
+      queueId: 420,
+      queueName: 'Clasificatoria Solo/Dúo',
+      gameMode: 'CLASSIC',
+      state: 'Pending',
+      canAccept: true,
+    });
+    const empty = baseState({ receivedInvitations: [] });
+    const withOne = baseState({ receivedInvitations: [makeInvite('inv-1')] });
+    const withTwo = baseState({ receivedInvitations: [makeInvite('inv-1'), makeInvite('inv-2')] });
+
+    expect(detectFeedbackEvents(null, withOne, notified)).toEqual([]);
+    expect(detectFeedbackEvents(empty, withOne, notified)).toEqual(['invitationReceived']);
+    expect(detectFeedbackEvents(withOne, withOne, notified)).toEqual([]);
+    expect(detectFeedbackEvents(withOne, withTwo, notified)).toEqual(['invitationReceived']);
+  });
 });

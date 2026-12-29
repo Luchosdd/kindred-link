@@ -26,14 +26,36 @@ export function IdleView() {
       : phase === 'Reconnect'
         ? 'Tu partida está esperando reconexión en la PC.'
         : phase === 'WaitingForStats' || phase === 'EndOfGame'
-          ? 'Finalizando partida. Creá un nuevo lobby abajo o desde la PC.'
+          ? 'Finalizando partida. Tocá «Jugar de nuevo» para volver con tu equipo o elegí otra cola abajo.'
           : 'Cliente conectado y listo. Elegí una cola de League of Legends para crear un lobby.';
 
+  const isPostGame =
+    Boolean(state?.lcuConnected) && (phase === 'EndOfGame' || phase === 'WaitingForStats');
   const canCreateLobby =
     Boolean(state?.lcuConnected) && phase !== 'InProgress' && phase !== 'Reconnect';
 
   return (
     <>
+      {isPostGame && (
+        <section class="card">
+          <div class="phase-banner">
+            <div>
+              <p class="section-title">Fin de partida</p>
+              <div class="phase-label">¿Otra partida?</div>
+            </div>
+          </div>
+          <p class="muted">Volvé directo al lobby con tu equipo en la misma cola.</p>
+          <button
+            type="button"
+            class="btn btn-ivory cta-btn"
+            disabled={busy}
+            onClick={() => void dispatchCommand({ type: 'playAgain' })}
+          >
+            {pendingCommand.value === 'playAgain' ? 'Volviendo al lobby…' : 'Jugar de nuevo'}
+          </button>
+        </section>
+      )}
+
       {canCreateLobby && queues.length > 0 && (
         <section class="card">
           <div class="phase-banner">

@@ -62,7 +62,7 @@ export function LegalModal({ onClose }: LegalModalProps) {
         </p>
 
         <div class="feedback-settings">
-          <div class="kv-label">Alertas (partida encontrada, aceptar, rechazar y pick)</div>
+          <div class="kv-label">Alertas (partida, invitaciones y tu turno de pick)</div>
           <div class="feedback-row">
             <button
               type="button"

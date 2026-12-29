@@ -20,6 +20,7 @@ pub enum ClientCommand {
         queue_id: i64,
     },
     LeaveLobby,
+    PlayAgain,
     #[serde(rename_all = "camelCase")]
     AcceptInvitation {
         invitation_id: String,

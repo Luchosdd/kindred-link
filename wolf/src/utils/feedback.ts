@@ -6,7 +6,8 @@ export type FeedbackEvent =
   | 'matchAccepted'
   | 'matchDeclined'
   | 'yourPickTurn'
-  | 'actionConfirmed';
+  | 'actionConfirmed'
+  | 'invitationReceived';
 
 export const FEEDBACK_STORAGE_KEY = 'kindred.wolf.feedback.v1';
 
@@ -95,6 +96,11 @@ export function detectFeedbackEvents(
     events.push('matchDeclined');
   }
 
+  const prevInviteIds = new Set(prev.receivedInvitations.map((i) => i.invitationId));
+  if (next.receivedInvitations.some((i) => !prevInviteIds.has(i.invitationId))) {
+    events.push('invitationReceived');
+  }
+
   if (next.phase !== 'ChampSelect') {
     notifiedPickActions.clear();
   } else if (next.champSelect) {
@@ -137,6 +143,7 @@ const HAPTIC_PATTERNS: Record<FeedbackEvent, number | number[]> = {
   matchDeclined: [90],
   yourPickTurn: [110, 70, 180],
   actionConfirmed: 30,
+  invitationReceived: [40, 60, 40],
 };
 
 let sharedAudioCtx: AudioContext | null = null;
@@ -246,6 +253,11 @@ export function triggerFeedback(event: FeedbackEvent): void {
         playTone(ctx, 587.33, 0.0, 0.28, 'sine', 0.15);
         playTone(ctx, 739.99, 0.12, 0.3, 'sine', 0.14);
         playTone(ctx, 880.0, 0.24, 0.45, 'triangle', 0.12);
+        break;
+      case 'invitationReceived':
+        // Campanada suave de dos notas al recibir invitación
+        playTone(ctx, 659.25, 0.0, 0.16, 'sine', 0.11);
+        playTone(ctx, 987.77, 0.1, 0.24, 'sine', 0.1);
         break;
     }
   } catch {

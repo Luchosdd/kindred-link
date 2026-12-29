@@ -262,6 +262,7 @@ export interface KindredState {
 export type ClientCommand =
   | { type: 'createLobby'; queueId: number }
   | { type: 'leaveLobby' }
+  | { type: 'playAgain' }
   | { type: 'acceptInvitation'; invitationId: string }
   | { type: 'declineInvitation'; invitationId: string }
   | { type: 'inviteFriend'; toSummonerId: number }

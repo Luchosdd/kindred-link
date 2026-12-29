@@ -382,6 +382,7 @@ impl LambEngine {
         match cmd {
             ClientCommand::CreateLobby { .. } => "Wolf: crear lobby".to_string(),
             ClientCommand::LeaveLobby => "Wolf: salir del lobby".to_string(),
+            ClientCommand::PlayAgain => "Wolf: jugar de nuevo".to_string(),
             ClientCommand::AcceptInvitation { .. } => "Wolf: aceptar invitación".to_string(),
             ClientCommand::DeclineInvitation { .. } => "Wolf: rechazar invitación".to_string(),
             ClientCommand::InviteFriend { .. } => "Wolf: invitar amigo".to_string(),
@@ -448,6 +449,22 @@ impl LambEngine {
             }
             ClientCommand::LeaveLobby => {
                 client.delete_value("/lol-lobby/v2/lobby").await?;
+                self.refresh_lobby(&client).await;
+            }
+            ClientCommand::PlayAgain => {
+                client.post_value("/lol-lobby/v2/play-again", None).await?;
+                if let Ok(phase_val) = client.get_value("/lol-gameflow/v1/gameflow-phase").await {
+                    if let Some(phase_str) = phase_val.as_str() {
+                        let next_phase = GameflowPhase::from_lcu_str(phase_str);
+                        self.update_state(|s| {
+                            if s.phase != next_phase {
+                                s.phase = next_phase;
+                                return true;
+                            }
+                            false
+                        });
+                    }
+                }
                 self.refresh_lobby(&client).await;
             }
             ClientCommand::AcceptInvitation { invitation_id } => {

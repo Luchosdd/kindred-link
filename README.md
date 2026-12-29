@@ -6,7 +6,7 @@ Control remoto móvil liviano para el flujo previo a una partida de **League of 
 
 ## Funcionalidades principales
 
-- **Lobby:** crear salas (colas de LoL), enviar y recibir invitaciones, selector de roles en Draft/Ranked, configuración de slots en **Swiftplay** y avisos de penalización por *dodge* o baja prioridad.
+- **Lobby:** crear salas (colas de LoL), enviar y recibir invitaciones (con alerta sonora/háptica suave), botón **Jugar de nuevo** en post-partida, selector de roles en Draft/Ranked, configuración de slots en **Swiftplay** y avisos de penalización por *dodge* o baja prioridad.
 - **Ready Check:** aceptación o rechazo manual con cuenta regresiva sincronizada y alertas sonoras/hápticas.
 - **Champ Select completo:** *hover*, *ban* y *pick* con confirmación real por turno, campeones favoritos (*mains*), intercambios de orden/rol/campeón, hechizos, runas recomendadas + editor, skins/chromas, chat de equipo en solo lectura, soporte **ARAM** (*reroll* y banca) y **Arena** (Valentía y favoritos del público).
 - **Reconexión silenciosa en segundo plano:** al volver desde otra app o desbloquear el celular, Wolf resincroniza estado vía HTTP + chequeo de WebSocket zombie, y mantiene la pantalla encendida (*Screen Wake Lock*) solo durante *Champ Select*.
