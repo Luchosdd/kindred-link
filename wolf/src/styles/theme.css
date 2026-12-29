@@ -49,6 +49,12 @@ body {
   gap: 20px;
 }
 
+.app-content {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
 /* Minimal borderless ghost header */
 .header-bar {
   display: flex;

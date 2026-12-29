@@ -45,7 +45,11 @@ export function App() {
     }
     if (
       state.lobby &&
-      (state.phase === 'Lobby' || state.phase === 'Matchmaking' || state.phase === 'ReadyCheck')
+      state.lobby.queueId > 0 &&
+      (state.phase === 'Lobby' ||
+        state.phase === 'Matchmaking' ||
+        state.phase === 'ReadyCheck' ||
+        state.phase === 'None')
     ) {
       return <LobbyView />;
     }
@@ -113,7 +117,7 @@ export function App() {
           {commandNotice.value.text}
         </div>
       )}
-      <div class={controlsStale ? 'stale-guard' : undefined} aria-disabled={controlsStale || undefined}>
+      <div class={controlsStale ? 'app-content stale-guard' : 'app-content'} aria-disabled={controlsStale || undefined}>
         {showInvitations && <InvitationsBanner />}
         {renderMain()}
         {sessionAuth.value && <ReadyCheckOverlay />}

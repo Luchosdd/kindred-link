@@ -446,25 +446,16 @@ impl LambEngine {
                 let body = json!({ "queueId": queue_id });
                 client.post_value("/lol-lobby/v2/lobby", Some(&body)).await?;
                 self.refresh_lobby(&client).await;
+                self.refresh_phase(&client).await;
             }
             ClientCommand::LeaveLobby => {
                 client.delete_value("/lol-lobby/v2/lobby").await?;
                 self.refresh_lobby(&client).await;
+                self.refresh_phase(&client).await;
             }
             ClientCommand::PlayAgain => {
                 client.post_value("/lol-lobby/v2/play-again", None).await?;
-                if let Ok(phase_val) = client.get_value("/lol-gameflow/v1/gameflow-phase").await {
-                    if let Some(phase_str) = phase_val.as_str() {
-                        let next_phase = GameflowPhase::from_lcu_str(phase_str);
-                        self.update_state(|s| {
-                            if s.phase != next_phase {
-                                s.phase = next_phase;
-                                return true;
-                            }
-                            false
-                        });
-                    }
-                }
+                self.refresh_phase(&client).await;
                 self.refresh_lobby(&client).await;
             }
             ClientCommand::AcceptInvitation { invitation_id } => {
@@ -486,6 +477,7 @@ impl LambEngine {
                 }
                 self.refresh_received_invitations(&client, None).await;
                 self.refresh_lobby(&client).await;
+                self.refresh_phase(&client).await;
             }
             ClientCommand::DeclineInvitation { invitation_id } => {
                 if let Some(party_id) = invitation_id.strip_prefix("party:") {
@@ -541,12 +533,14 @@ impl LambEngine {
                     .await?;
                 self.refresh_lobby(&client).await;
                 self.refresh_search(&client).await;
+                self.refresh_phase(&client).await;
             }
             ClientCommand::CancelQueue => {
                 client
                     .delete_value("/lol-lobby/v2/lobby/matchmaking/search")
                     .await?;
                 self.refresh_search(&client).await;
+                self.refresh_phase(&client).await;
             }
             ClientCommand::SetDraftRoles {
                 first_preference,
@@ -901,12 +895,19 @@ impl LambEngine {
             if event_type == "Delete" {
                 self.update_state(|s| {
                     s.lobby = None;
+                    if s.phase == GameflowPhase::Lobby {
+                        s.phase = GameflowPhase::None;
+                    }
                     true
                 });
                 self.refresh_received_invitations(client, None).await;
             } else {
                 self.update_state(|s| {
-                    s.lobby = Some(parse_lobby_state(data, s.lobby.as_ref()));
+                    let lobby = parse_lobby_state(data, s.lobby.as_ref());
+                    if lobby.queue_id > 0 && s.phase == GameflowPhase::None {
+                        s.phase = GameflowPhase::Lobby;
+                    }
+                    s.lobby = Some(lobby);
                     true
                 });
             }
@@ -985,6 +986,27 @@ impl LambEngine {
         }
     }
 
+    async fn refresh_phase(&self, client: &LcuClient) {
+        if let Ok(phase_val) = client.get_value("/lol-gameflow/v1/gameflow-phase").await {
+            if let Some(phase_str) = phase_val.as_str() {
+                let next_phase = GameflowPhase::from_lcu_str(phase_str);
+                self.update_state(|s| {
+                    if s.phase != next_phase {
+                        s.phase = next_phase.clone();
+                        if next_phase != GameflowPhase::ReadyCheck {
+                            s.ready_check = None;
+                        }
+                        if next_phase != GameflowPhase::ChampSelect {
+                            s.champ_select = None;
+                        }
+                        return true;
+                    }
+                    false
+                });
+            }
+        }
+    }
+
     async fn refresh_lobby(&self, client: &LcuClient) {
         match client.get_value("/lol-lobby/v2/lobby").await {
             Ok(raw) => {
@@ -994,17 +1016,26 @@ impl LambEngine {
                     }
                 }
                 self.update_state(|s| {
-                    s.lobby = Some(parse_lobby_state(&raw, s.lobby.as_ref()));
+                    let lobby = parse_lobby_state(&raw, s.lobby.as_ref());
+                    if lobby.queue_id > 0 && s.phase == GameflowPhase::None {
+                        s.phase = GameflowPhase::Lobby;
+                    }
+                    s.lobby = Some(lobby);
                     true
                 });
             }
             Err(LcuError::HttpStatus { status, .. }) if status.as_u16() == 404 => {
                 self.update_state(|s| {
+                    let mut changed = false;
                     if s.lobby.is_some() {
                         s.lobby = None;
-                        return true;
+                        changed = true;
                     }
-                    false
+                    if s.phase == GameflowPhase::Lobby {
+                        s.phase = GameflowPhase::None;
+                        changed = true;
+                    }
+                    changed
                 });
             }
             Err(_) => {}

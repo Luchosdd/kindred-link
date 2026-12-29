@@ -158,8 +158,18 @@ function getOrCreateTransport(): TransportClient {
   return activeTransport;
 }
 
+export function shouldIgnoreStaleSnapshot(
+  prev: KindredState | null,
+  next: KindredState,
+): boolean {
+  return prev !== null && next.seq < prev.seq && next.serverTimeMs <= prev.serverTimeMs + 1500;
+}
+
 function applyIncomingState(next: KindredState): void {
   const prev = kindredState.value;
+  if (shouldIgnoreStaleSnapshot(prev, next)) {
+    return;
+  }
   kindredState.value = next;
   serverTimeOffsetMs.value = next.serverTimeMs - Date.now();
   clearStaleTimer();

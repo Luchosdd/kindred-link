@@ -5,6 +5,7 @@ import {
   handleConnectionStatusChange,
   isGuardStillValid,
   isStale,
+  shouldIgnoreStaleSnapshot,
   STALE_THRESHOLD_MS,
   unpairDevice,
 } from './session';
@@ -126,5 +127,25 @@ describe('stale connection guard', () => {
     handleConnectionStatusChange('live');
     expect(isStale.value).toBe(false);
     vi.useRealTimers();
+  });
+});
+
+describe('shouldIgnoreStaleSnapshot', () => {
+  it('ignores out-of-order lower seq within the same server run', () => {
+    const prev = { ...makeChampSelectState(), seq: 12, serverTimeMs: 1_000_000, phase: 'Lobby' as const };
+    const older = { ...prev, seq: 11, serverTimeMs: 1_000_200, phase: 'None' as const };
+    expect(shouldIgnoreStaleSnapshot(prev, older)).toBe(true);
+  });
+
+  it('accepts equal or newer seq snapshots', () => {
+    const prev = { ...makeChampSelectState(), seq: 12, serverTimeMs: 1_000_000 };
+    expect(shouldIgnoreStaleSnapshot(prev, { ...prev, seq: 12, serverTimeMs: 1_000_010 })).toBe(false);
+    expect(shouldIgnoreStaleSnapshot(prev, { ...prev, seq: 13, serverTimeMs: 1_000_010 })).toBe(false);
+  });
+
+  it('accepts restarted seq after serverTimeMs advances beyond 1500ms', () => {
+    const prev = { ...makeChampSelectState(), seq: 42, serverTimeMs: 1_000_000 };
+    const restarted = { ...prev, seq: 1, serverTimeMs: 1_002_000 };
+    expect(shouldIgnoreStaleSnapshot(prev, restarted)).toBe(false);
   });
 });
