@@ -29,7 +29,7 @@ Control remoto móvil liviano para el flujo previo a una partida de **League of 
 
 ## Uso rápido
 
-1. Descargá (o compilá) y ejecutá `lamb.exe` — aparecerá en la bandeja del sistema de Windows.
+1. Descargá `lamb.exe` desde [GitHub Releases](https://github.com/Luchosdd/kindred-link/releases/latest) (o compilalo) y ejecutalo — aparecerá en la bandeja del sistema de Windows.
 2. Permití el acceso en el Firewall de Windows (red Privada) si te lo solicita.
 3. Escaneá el **QR** (o ingresá el **PIN**) desde el celular en la misma red Wi-Fi.
 4. *(Opcional)* Agregá Wolf a la pantalla de inicio desde el menú del navegador móvil o desde el botón `ⓘ` de Wolf.
