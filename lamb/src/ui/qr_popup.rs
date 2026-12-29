@@ -3,9 +3,10 @@ use crate::core::activity::{ActivityEntry, ActivityOutcome};
 use crate::core::engine::LambEngine;
 use crate::core::state::{unix_now_ms, GameflowPhase};
 use crate::transport::auth::{AuthEvent, AuthManager, PublicPairedDevice};
-use crate::transport::net_ip::list_lan_interfaces;
+use crate::transport::net_ip::{ipv4_subnet_prefix, is_shared_hotspot_ip, list_lan_interfaces};
 use crate::ui::autostart;
 use crate::ui::clipboard::copy_text_to_clipboard;
+use crate::ui::firewall;
 use crate::ui::gdiplus::{rgb, to_colorref, GpCanvas};
 use crate::ui::qr_model::QrPopupModel;
 use crate::ui::{make_int_resource, to_wide};
@@ -77,6 +78,10 @@ const C_DANGER_PRESS: u32 = rgb(0xFC, 0xDC, 0xE2); // #FCDCE2
 const C_DANGER_BORDER: u32 = rgb(0xF6, 0xCF, 0xD6); // #F6CFD6
 const C_DANGER_INK: u32 = rgb(0xBE, 0x12, 0x3C); // #BE123C
 
+const C_WARN_BG: u32 = rgb(0xFE, 0xF7, 0xE6); // #FEF7E6
+const C_WARN_BORDER: u32 = rgb(0xF5, 0xCB, 0x7A); // #F5CB7A
+const C_WARN_INK: u32 = rgb(0x92, 0x40, 0x0E); // #92400E
+
 const C_OK: u32 = rgb(0x10, 0xB9, 0x81); // #10B981
 const C_OK_TEXT: u32 = rgb(0x05, 0x96, 0x69); // #059669
 const C_OK_HALO: u32 = rgb(0xD1, 0xFA, 0xE5); // #D1FAE5
@@ -92,6 +97,7 @@ pub enum PopupView {
     Status,
     Qr,
     Settings,
+    Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +113,9 @@ enum HitAction {
     ToggleAutostart,
     CheckUpdate,
     InstallUpdate,
+    OpenHelp,
+    AllowFirewall,
+    TestLocalBrowser,
     Unpair(usize),
 }
 
@@ -137,6 +146,7 @@ struct SceneData<'a> {
     log_expanded: bool,
     rescan_busy: bool,
     rescan_feedback: Option<(String, bool)>,
+    firewall_feedback: Option<(String, bool)>,
     pairing_banner: Option<String>,
     autostart_on: bool,
     update_state: &'a UpdateUiState,
@@ -181,6 +191,7 @@ struct PopupContext {
     update_state: Arc<Mutex<UpdateUiState>>,
     rescan_busy: bool,
     rescan_feedback: Arc<Mutex<Option<(String, bool, u64)>>>,
+    firewall_feedback: Option<(String, bool, u64)>,
     pairing_banner: Arc<Mutex<Option<(String, u64)>>>,
     visible_devices: Vec<PublicPairedDevice>,
     recent_activity: Vec<ActivityEntry>,
@@ -434,6 +445,7 @@ pub fn show_or_focus_qr_popup(
             update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
             rescan_busy: false,
             rescan_feedback,
+            firewall_feedback: None,
             pairing_banner,
             visible_devices,
             recent_activity,
@@ -525,6 +537,7 @@ unsafe fn handle_action(hwnd: HWND, ctx: &mut PopupContext, action: HitAction) {
                         PopupView::Settings
                     }
                 }
+                PopupView::Help => PopupView::Qr,
             };
             ctx.hovered = None;
             ctx.pressed = None;
@@ -614,6 +627,37 @@ unsafe fn handle_action(hwnd: HWND, ctx: &mut PopupContext, action: HitAction) {
                         PostMessageW(hwnd_addr as HWND, WM_RESCAN_RESULT, 0, 0);
                     }
                 });
+            }
+        }
+        HitAction::OpenHelp => {
+            ctx.view = PopupView::Help;
+            ctx.hovered = None;
+            ctx.pressed = None;
+            sync_window_size(hwnd, ctx);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        HitAction::AllowFirewall => {
+            let until = unix_now_ms().saturating_add(5000);
+            match firewall::request_firewall_allow_rule(ctx.model.port) {
+                Ok(()) => {
+                    ctx.firewall_feedback =
+                        Some(("Regla de Firewall solicitada ✓".to_string(), true, until));
+                    ctx.engine
+                        .record_activity("Regla de Firewall solicitada", ActivityOutcome::Ok);
+                }
+                Err(msg) => {
+                    ctx.firewall_feedback = Some((msg, false, until));
+                    ctx.engine
+                        .record_activity("Permiso de Firewall cancelado", ActivityOutcome::Fail);
+                }
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        HitAction::TestLocalBrowser => {
+            if let Err(msg) = firewall::open_local_test_in_browser(ctx.model.port) {
+                ctx.firewall_feedback =
+                    Some((msg, false, unix_now_ms().saturating_add(4000)));
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
         }
         HitAction::ToggleAutostart => {
@@ -805,6 +849,11 @@ unsafe extern "system" fn popup_wnd_proc(
                     .and_then(|g| g.clone())
                     .filter(|(_, _, until)| now_ms < *until)
                     .map(|(msg, ok, _)| (msg, ok));
+                let fw_fb = ctx
+                    .firewall_feedback
+                    .clone()
+                    .filter(|(_, _, until)| now_ms < *until)
+                    .map(|(msg, ok, _)| (msg, ok));
                 let upd = ctx
                     .update_state
                     .lock()
@@ -821,6 +870,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     log_expanded: ctx.log_expanded,
                     rescan_busy: ctx.rescan_busy,
                     rescan_feedback: rescan_fb,
+                    firewall_feedback: fw_fb,
                     pairing_banner: banner,
                     autostart_on: autostart::is_autostart_enabled(),
                     update_state: &upd,
@@ -877,14 +927,23 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_TIMER => {
             if wparam == TIMER_REFRESH_ID {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PopupContext;
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupContext;
                 if !ptr.is_null() {
-                    let ctx = &*ptr;
+                    let ctx = &mut *ptr;
+                    let now = unix_now_ms();
+                    let mut dirty = false;
+                    if ctx
+                        .firewall_feedback
+                        .as_ref()
+                        .map(|(_, _, u)| now >= *u)
+                        .unwrap_or(false)
+                    {
+                        ctx.firewall_feedback = None;
+                        dirty = true;
+                    }
                     if ctx.view == PopupView::Qr {
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        dirty = true;
                     } else if ctx.view == PopupView::Status {
-                        let now = unix_now_ms();
-                        let mut dirty = false;
                         if let Ok(mut b) = ctx.pairing_banner.lock() {
                             if b.as_ref().map(|(_, u)| now >= *u).unwrap_or(false) {
                                 *b = None;
@@ -897,9 +956,9 @@ unsafe extern "system" fn popup_wnd_proc(
                                 dirty = true;
                             }
                         }
-                        if dirty {
-                            InvalidateRect(hwnd, std::ptr::null(), 0);
-                        }
+                    }
+                    if dirty {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                 }
             }
@@ -948,6 +1007,7 @@ unsafe fn render_scene(hdc: *mut c_void, width: i32, height: i32, s: &SceneData<
         PopupView::Status => render_status_view(hdc, &gp, s, &mut hits),
         PopupView::Qr => render_qr_view(hdc, &gp, s, &mut hits),
         PopupView::Settings => render_settings_view(hdc, &gp, s, &mut hits),
+        PopupView::Help => render_help_view(hdc, &gp, s, &mut hits),
     }
 
     hits
@@ -990,6 +1050,7 @@ unsafe fn render_header(
         PopupView::Status => "Lamb",
         PopupView::Qr => "Vincular Wolf",
         PopupView::Settings => "Ajustes",
+        PopupView::Help => "Ayuda de red",
     };
 
     let title_font = create_ui_font(scale_px(16, sc), FW_SEMIBOLD as i32, "Segoe UI");
@@ -1053,7 +1114,7 @@ unsafe fn render_header(
 
     // Botón derecho del header
     let btn_label = match s.view {
-        PopupView::Settings => "← Volver",
+        PopupView::Settings | PopupView::Help => "← Volver",
         PopupView::Qr if !s.devices.is_empty() => "← Volver",
         _ => "Ajustes",
     };
@@ -1420,15 +1481,16 @@ unsafe fn render_qr_view(
     let sc = s.scale;
     let margin = 20;
     let card_w = BASE_CLIENT_W - margin * 2;
+    let is_shared = is_shared_hotspot_ip(s.model.current_ip());
 
     // Contenedor QR blanco centrado y limpio
-    let qr_box = 224;
+    let qr_box = 212;
     let qr_x = (BASE_CLIENT_W - qr_box) / 2;
-    let qr_y = 74;
+    let qr_y = 68;
     draw_card(gp, qr_x, qr_y, qr_box, qr_box, C_WHITE, C_BORDER, sc);
 
     if let Ok((width, modules)) = s.model.qr_matrix() {
-        let inner_max = scale_px(qr_box - 28, sc);
+        let inner_max = scale_px(qr_box - 26, sc);
         let module_px = (inner_max / width as i32).max(2);
         let draw_size = module_px * width as i32;
         let ox = scale_px(qr_x, sc) + (scale_px(qr_box, sc) - draw_size) / 2;
@@ -1457,9 +1519,9 @@ unsafe fn render_qr_view(
         hdc,
         &s.model.formatted_pin(),
         scale_px(margin, sc),
-        scale_px(308, sc),
+        scale_px(286, sc),
         scale_px(margin + card_w, sc),
-        scale_px(346, sc),
+        scale_px(324, sc),
     );
     DeleteObject(pin_font as _);
 
@@ -1472,9 +1534,9 @@ unsafe fn render_qr_view(
             hdc,
             "¡Enlace copiado al portapapeles!",
             scale_px(margin, sc),
-            scale_px(348, sc),
+            scale_px(326, sc),
             scale_px(margin + card_w, sc),
-            scale_px(370, sc),
+            scale_px(348, sc),
         );
     } else {
         let (meta_text, expired) = s.model.condensed_meta(s.now_ms);
@@ -1483,15 +1545,66 @@ unsafe fn render_qr_view(
             hdc,
             &meta_text,
             scale_px(margin, sc),
-            scale_px(348, sc),
+            scale_px(326, sc),
             scale_px(margin + card_w, sc),
-            scale_px(370, sc),
+            scale_px(348, sc),
         );
     }
     DeleteObject(meta_font as _);
 
-    // Selector de interfaz LAN (solo si hay más de una)
-    if s.model.interfaces.len() > 1 {
+    // Zona media: advertencia de red compartida (192.168.137.x) y/o selector de IP LAN
+    if is_shared {
+        let warn_w = if s.model.interfaces.len() > 1 {
+            248
+        } else {
+            card_w
+        };
+        gp.fill_and_stroke_round_rect(
+            scale_f(margin as f32, sc),
+            scale_f(354.0, sc),
+            scale_f(warn_w as f32, sc),
+            scale_f(44.0, sc),
+            scale_f(10.0, sc),
+            C_WARN_BG,
+            C_WARN_BORDER,
+            1.0,
+        );
+        let warn_font = create_ui_font(scale_px(11, sc), FW_MEDIUM as i32, "Segoe UI");
+        SelectObject(hdc, warn_font as _);
+        SetTextColor(hdc, to_colorref(C_WARN_INK));
+        let warn_msg = if s.model.interfaces.len() > 1 {
+            "Red compartida (192.168.137.x): verificá tu Wi-Fi."
+        } else {
+            "Red compartida (192.168.137.x): verificá que tu celular esté en esta misma red."
+        };
+        draw_text_wrap(
+            hdc,
+            warn_msg,
+            scale_px(margin + 10, sc),
+            scale_px(360, sc),
+            scale_px(margin + warn_w - 10, sc),
+            scale_px(396, sc),
+        );
+        DeleteObject(warn_font as _);
+
+        if s.model.interfaces.len() > 1 {
+            draw_button(
+                hdc,
+                gp,
+                s,
+                hits,
+                HitAction::SwitchIp,
+                margin + 256,
+                362,
+                84,
+                28,
+                "Cambiar IP",
+                BtnStyle::Secondary,
+                11,
+                9.0,
+            );
+        }
+    } else if s.model.interfaces.len() > 1 {
         draw_button(
             hdc,
             gp,
@@ -1499,7 +1612,7 @@ unsafe fn render_qr_view(
             hits,
             HitAction::SwitchIp,
             90,
-            378,
+            364,
             200,
             28,
             "Cambiar IP de red LAN",
@@ -1517,7 +1630,7 @@ unsafe fn render_qr_view(
         hits,
         HitAction::CopyLink,
         margin,
-        420,
+        408,
         164,
         40,
         "Copiar enlace",
@@ -1532,7 +1645,7 @@ unsafe fn render_qr_view(
         hits,
         HitAction::NewCode,
         margin + 176,
-        420,
+        408,
         164,
         40,
         "Nuevo código",
@@ -1541,20 +1654,176 @@ unsafe fn render_qr_view(
         11.0,
     );
 
-    // Ayuda rápida de Firewall
-    let hint_font = create_ui_font(scale_px(11, sc), FW_NORMAL as i32, "Segoe UI");
-    SelectObject(hdc, hint_font as _);
-    SetTextColor(hdc, to_colorref(C_SUBTLE));
-    draw_text_center(
+    // Botón asistente interactivo «¿No carga?»
+    draw_button(
         hdc,
-        "¿No carga? Verificá mismo Wi-Fi y permiso de Firewall.",
-        scale_px(margin, sc),
-        scale_px(474, sc),
-        scale_px(margin + card_w, sc),
-        scale_px(498, sc),
+        gp,
+        s,
+        hits,
+        HitAction::OpenHelp,
+        margin,
+        460,
+        card_w,
+        34,
+        "¿No carga en el celular? Ver ayuda y Firewall ▸",
+        BtnStyle::Ghost,
+        12,
+        10.0,
     );
     SelectObject(hdc, old);
-    DeleteObject(hint_font as _);
+}
+
+unsafe fn render_help_view(
+    hdc: *mut c_void,
+    gp: &GpCanvas,
+    s: &SceneData<'_>,
+    hits: &mut Vec<HitRegion>,
+) {
+    let sc = s.scale;
+    let margin = 20;
+    let card_w = BASE_CLIENT_W - margin * 2;
+    let pad = 16;
+    let cur_ip = s.model.current_ip();
+    let prefix = ipv4_subnet_prefix(cur_ip);
+    let is_shared = is_shared_hotspot_ip(cur_ip);
+
+    let section_font = create_ui_font(scale_px(13, sc), FW_SEMIBOLD as i32, "Segoe UI");
+    let body_font = create_ui_font(scale_px(12, sc), FW_NORMAL as i32, "Segoe UI");
+    let small_font = create_ui_font(scale_px(11, sc), FW_MEDIUM as i32, "Segoe UI");
+
+    // Tarjeta 1: Firewall de Windows (1 clic)
+    let fw_y = 70;
+    let fw_h = 132;
+    draw_card(gp, margin, fw_y, card_w, fw_h, C_SURFACE, C_BORDER, sc);
+
+    let old = SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, to_colorref(C_INK));
+    draw_text_left(
+        hdc,
+        "1. Firewall de Windows",
+        scale_px(margin + pad, sc),
+        scale_px(fw_y + 12, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(fw_y + 32, sc),
+    );
+
+    SelectObject(hdc, body_font as _);
+    let (fw_msg, fw_color) = match &s.firewall_feedback {
+        Some((msg, ok)) => (msg.as_str(), if *ok { C_OK_TEXT } else { C_DANGER_INK }),
+        None => (
+            "Si tu red está en Pública o cerraste el aviso, Windows bloquea el puerto.",
+            C_MUTED,
+        ),
+    };
+    SetTextColor(hdc, to_colorref(fw_color));
+    draw_text_wrap(
+        hdc,
+        fw_msg,
+        scale_px(margin + pad, sc),
+        scale_px(fw_y + 36, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(fw_y + 76, sc),
+    );
+
+    draw_button(
+        hdc,
+        gp,
+        s,
+        hits,
+        HitAction::AllowFirewall,
+        margin + pad,
+        fw_y + 80,
+        card_w - pad * 2,
+        38,
+        "Permitir en Firewall (1 clic)",
+        BtnStyle::Primary,
+        13,
+        11.0,
+    );
+
+    // Tarjeta 2: Verificá tu Wi-Fi y celular
+    let wifi_y = 214;
+    let wifi_h = 192;
+    draw_card(gp, margin, wifi_y, card_w, wifi_h, C_SURFACE, C_BORDER, sc);
+
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, to_colorref(C_INK));
+    draw_text_left(
+        hdc,
+        "2. Verificá tu Wi-Fi y celular",
+        scale_px(margin + pad, sc),
+        scale_px(wifi_y + 12, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(wifi_y + 32, sc),
+    );
+
+    SelectObject(hdc, body_font as _);
+    SetTextColor(hdc, to_colorref(C_MUTED));
+    let same_net = format!(
+        "• Misma red: revisá en tu celular que su IP Wi-Fi empiece con {prefix} (si es distinta, están en redes separadas)."
+    );
+    draw_text_wrap(
+        hdc,
+        &same_net,
+        scale_px(margin + pad, sc),
+        scale_px(wifi_y + 36, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(wifi_y + 92, sc),
+    );
+    draw_text_wrap(
+        hdc,
+        "• iPhone (iOS): Configuración → Privacidad → Red local → activá tu navegador (o probá en Safari).",
+        scale_px(margin + pad, sc),
+        scale_px(wifi_y + 98, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(wifi_y + 152, sc),
+    );
+
+    if is_shared {
+        SelectObject(hdc, small_font as _);
+        SetTextColor(hdc, to_colorref(C_WARN_INK));
+        draw_text_left(
+            hdc,
+            "Tu PC usa una red compartida (192.168.137.x).",
+            scale_px(margin + pad, sc),
+            scale_px(wifi_y + 158, sc),
+            scale_px(margin + card_w - pad, sc),
+            scale_px(wifi_y + 180, sc),
+        );
+    }
+
+    // Pie: botón de autoprueba local
+    draw_button(
+        hdc,
+        gp,
+        s,
+        hits,
+        HitAction::TestLocalBrowser,
+        margin,
+        420,
+        card_w,
+        38,
+        "Probar Wolf en esta PC (127.0.0.1)",
+        BtnStyle::Secondary,
+        13,
+        11.0,
+    );
+
+    SelectObject(hdc, body_font as _);
+    SetTextColor(hdc, to_colorref(C_SUBTLE));
+    draw_text_wrap(
+        hdc,
+        "Si abre en la PC pero no en el celular, el bloqueo es de red o Firewall.",
+        scale_px(margin, sc),
+        scale_px(466, sc),
+        scale_px(margin + card_w, sc),
+        scale_px(506, sc),
+    );
+
+    SelectObject(hdc, old);
+    DeleteObject(section_font as _);
+    DeleteObject(body_font as _);
+    DeleteObject(small_font as _);
 }
 
 unsafe fn render_settings_view(
@@ -1572,9 +1841,9 @@ unsafe fn render_settings_view(
     let row_title_font = create_ui_font(scale_px(13, sc), FW_MEDIUM as i32, "Segoe UI");
     let body_font = create_ui_font(scale_px(12, sc), FW_NORMAL as i32, "Segoe UI");
 
-    // Tarjeta 1: Sistema (fila limpia con switch visual a la derecha)
-    let sys_y = 72;
-    let sys_h = 98;
+    // Tarjeta 1: Sistema (Iniciar con Windows + Firewall en 1 clic)
+    let sys_y = 68;
+    let sys_h = 152;
     draw_card(gp, margin, sys_y, card_w, sys_h, C_SURFACE, C_BORDER, sc);
 
     let old = SelectObject(hdc, section_font as _);
@@ -1583,9 +1852,9 @@ unsafe fn render_settings_view(
         hdc,
         "Sistema",
         scale_px(margin + pad, sc),
-        scale_px(sys_y + 12, sc),
+        scale_px(sys_y + 10, sc),
         scale_px(margin + card_w - pad, sc),
-        scale_px(sys_y + 30, sc),
+        scale_px(sys_y + 28, sc),
     );
 
     SelectObject(hdc, row_title_font as _);
@@ -1594,9 +1863,9 @@ unsafe fn render_settings_view(
         hdc,
         "Iniciar con Windows",
         scale_px(margin + pad, sc),
-        scale_px(sys_y + 42, sc),
+        scale_px(sys_y + 36, sc),
         scale_px(margin + card_w - pad - 58, sc),
-        scale_px(sys_y + 62, sc),
+        scale_px(sys_y + 56, sc),
     );
 
     SelectObject(hdc, body_font as _);
@@ -1605,14 +1874,14 @@ unsafe fn render_settings_view(
         hdc,
         "Abrir en bandeja al iniciar Windows",
         scale_px(margin + pad, sc),
-        scale_px(sys_y + 62, sc),
+        scale_px(sys_y + 56, sc),
         scale_px(margin + card_w - pad - 58, sc),
-        scale_px(sys_y + 92, sc),
+        scale_px(sys_y + 82, sc),
     );
 
     // Toggle / Switch redondeado antialiasado
     let sw_x = margin + card_w - pad - 44;
-    let sw_y = sys_y + 54;
+    let sw_y = sys_y + 46;
     let sw_hovered = s.hovered == Some(HitAction::ToggleAutostart);
     let track_color = if s.autostart_on {
         if sw_hovered { C_PRIMARY_HOVER } else { C_PRIMARY }
@@ -1641,19 +1910,71 @@ unsafe fn render_settings_view(
         action: HitAction::ToggleAutostart,
         rect: RECT {
             left: scale_px(margin + pad, sc),
-            top: scale_px(sys_y + 38, sc),
+            top: scale_px(sys_y + 32, sc),
             right: scale_px(margin + card_w - pad, sc),
-            bottom: scale_px(sys_y + sys_h - 8, sc),
+            bottom: scale_px(sys_y + 84, sc),
         },
     });
 
+    // Divisor y fila de Firewall de Windows
+    gp.draw_line(
+        scale_f((margin + pad) as f32, sc),
+        scale_f((sys_y + 86) as f32, sc),
+        scale_f((margin + card_w - pad) as f32, sc),
+        scale_f((sys_y + 86) as f32, sc),
+        C_DIVIDER,
+        1.0,
+    );
+
+    SelectObject(hdc, row_title_font as _);
+    SetTextColor(hdc, to_colorref(C_INK));
+    draw_text_left(
+        hdc,
+        "Firewall de Windows",
+        scale_px(margin + pad, sc),
+        scale_px(sys_y + 96, sc),
+        scale_px(margin + card_w - pad - 98, sc),
+        scale_px(sys_y + 116, sc),
+    );
+
+    SelectObject(hdc, body_font as _);
+    let (fw_sub, fw_sub_color) = match &s.firewall_feedback {
+        Some((msg, ok)) => (msg.as_str(), if *ok { C_OK_TEXT } else { C_DANGER_INK }),
+        None => ("Permitir puerto LAN en Privada y Pública", C_MUTED),
+    };
+    SetTextColor(hdc, to_colorref(fw_sub_color));
+    draw_text_wrap(
+        hdc,
+        fw_sub,
+        scale_px(margin + pad, sc),
+        scale_px(sys_y + 116, sc),
+        scale_px(margin + card_w - pad - 98, sc),
+        scale_px(sys_y + 148, sc),
+    );
+
+    draw_button(
+        hdc,
+        gp,
+        s,
+        hits,
+        HitAction::AllowFirewall,
+        margin + card_w - pad - 88,
+        sys_y + 104,
+        88,
+        30,
+        "Permitir",
+        BtnStyle::Secondary,
+        12,
+        9.0,
+    );
+
     // Tarjeta 2: Actualizaciones (alto ajustado al contenido sin espacio vacío muerto)
-    let upd_y = sys_y + sys_h + 14;
+    let upd_y = 232;
     let show_install = matches!(
         s.update_state,
         UpdateUiState::Available(_) | UpdateUiState::Downloading
     );
-    let upd_h = if show_install { 206 } else { 158 };
+    let upd_h = if show_install { 198 } else { 150 };
     draw_card(gp, margin, upd_y, card_w, upd_h, C_SURFACE, C_BORDER, sc);
 
     SelectObject(hdc, section_font as _);
@@ -1664,7 +1985,7 @@ unsafe fn render_settings_view(
         scale_px(margin + pad, sc),
         scale_px(upd_y + 12, sc),
         scale_px(margin + card_w - pad, sc),
-        scale_px(upd_y + 32, sc),
+        scale_px(upd_y + 30, sc),
     );
 
     SelectObject(hdc, row_title_font as _);
@@ -1674,9 +1995,9 @@ unsafe fn render_settings_view(
         hdc,
         &installed,
         scale_px(margin + pad, sc),
-        scale_px(upd_y + 40, sc),
+        scale_px(upd_y + 38, sc),
         scale_px(margin + card_w - pad, sc),
-        scale_px(upd_y + 60, sc),
+        scale_px(upd_y + 58, sc),
     );
 
     let (status_text, status_color) = match s.update_state {
@@ -1709,9 +2030,9 @@ unsafe fn render_settings_view(
         hdc,
         &status_text,
         scale_px(margin + pad, sc),
-        scale_px(upd_y + 63, sc),
+        scale_px(upd_y + 60, sc),
         scale_px(margin + card_w - pad, sc),
-        scale_px(upd_y + 98, sc),
+        scale_px(upd_y + 92, sc),
     );
 
     let check_label = if matches!(s.update_state, UpdateUiState::Checking) {
@@ -1726,7 +2047,7 @@ unsafe fn render_settings_view(
         hits,
         HitAction::CheckUpdate,
         margin + pad,
-        upd_y + 104,
+        upd_y + 98,
         card_w - pad * 2,
         38,
         check_label,
@@ -1748,7 +2069,7 @@ unsafe fn render_settings_view(
             hits,
             HitAction::InstallUpdate,
             margin + pad,
-            upd_y + 152,
+            upd_y + 146,
             card_w - pad * 2,
             38,
             &install_label,
@@ -2192,14 +2513,31 @@ mod tests {
         ];
         let idle_upd = UpdateUiState::Idle;
 
+        let shared_model = QrPopupModel::new(
+            vec![LanInterface {
+                name: "Ethernet".to_string(),
+                description: "ICS".to_string(),
+                ip: Ipv4Addr::new(192, 168, 137, 226),
+                is_primary: true,
+            }],
+            None,
+            35190,
+            PairingChallenge {
+                pair_token: "PreviewToken123456".to_string(),
+                pin: "438583".to_string(),
+                expires_at_ms: 200_000,
+            },
+        );
         let cases = [
-            ("status.png", PopupView::Status, false, false),
-            ("status_expanded.png", PopupView::Status, true, false),
-            ("qr.png", PopupView::Qr, false, false),
-            ("settings.png", PopupView::Settings, false, true),
+            ("status.png", PopupView::Status, false, false, &model),
+            ("status_expanded.png", PopupView::Status, true, false, &model),
+            ("qr.png", PopupView::Qr, false, false, &model),
+            ("qr_shared.png", PopupView::Qr, false, false, &shared_model),
+            ("help.png", PopupView::Help, false, false, &shared_model),
+            ("settings.png", PopupView::Settings, false, true, &model),
         ];
 
-        for (file, view, expanded, autostart_on) in cases {
+        for (file, view, expanded, autostart_on, scene_model) in cases {
             let w = BASE_CLIENT_W;
             let h = logical_client_height(view, expanded);
             unsafe {
@@ -2210,7 +2548,7 @@ mod tests {
 
                 let scene = SceneData {
                     view,
-                    model: &model,
+                    model: scene_model,
                     lcu_connected: true,
                     phase_label: "En lobby",
                     devices: &devices,
@@ -2218,6 +2556,7 @@ mod tests {
                     log_expanded: expanded,
                     rescan_busy: false,
                     rescan_feedback: None,
+                    firewall_feedback: None,
                     pairing_banner: None,
                     autostart_on,
                     update_state: &idle_upd,

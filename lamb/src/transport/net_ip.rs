@@ -51,10 +51,56 @@ pub fn detect_primary_outbound_ip() -> Option<Ipv4Addr> {
     }
 }
 
+/// Indica si la IP pertenece a la subred típica de red compartida / hotspot de Windows (`192.168.137.x`).
+pub fn is_shared_hotspot_ip(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [192, 168, 137, _])
+}
+
+/// Devuelve el prefijo de subred /24 de una IPv4 (ej. `"192.168.137."`).
+pub fn ipv4_subnet_prefix(ip: Ipv4Addr) -> String {
+    let o = ip.octets();
+    format!("{}.{}.{}.", o[0], o[1], o[2])
+}
+
+/// Ordena las interfaces candidatas priorizando `preferred`, luego redes LAN normales
+/// por encima de `192.168.137.x` (hotspot/ICS de Windows), luego `primary_outbound` y RFC1918.
+pub fn sort_lan_interfaces(
+    list: &mut Vec<LanInterface>,
+    preferred: Option<Ipv4Addr>,
+    primary_outbound: Option<Ipv4Addr>,
+) {
+    list.sort_by_key(|iface| {
+        let is_pref = preferred == Some(iface.ip);
+        let is_shared = is_shared_hotspot_ip(iface.ip);
+        let is_outbound = primary_outbound == Some(iface.ip);
+        let is_rfc1918 = iface.ip.is_private();
+        let rank_prefix = match iface.ip.octets() {
+            [192, 168, _, _] => 0u8,
+            [10, _, _, _] => 1u8,
+            [172, b, _, _] if (16..=31).contains(&b) => 2u8,
+            _ => 3u8,
+        };
+        (
+            !is_pref,
+            is_shared,
+            !is_outbound,
+            !is_rfc1918,
+            rank_prefix,
+            iface.ip.octets(),
+        )
+    });
+
+    list.dedup_by_key(|i| i.ip);
+    for (idx, iface) in list.iter_mut().enumerate() {
+        iface.is_primary = idx == 0;
+    }
+}
+
 /// Lista las interfaces IPv4 candidatas para el código QR LAN, ordenadas por prioridad:
 /// 1. `preferred_lan_ip` (si el usuario eligió una y sigue activa)
-/// 2. IP principal de salida hacia la red local
-/// 3. Redes privadas RFC1918 (192.168.x.x, 10.x.x.x, 172.16–31.x.x)
+/// 2. Redes LAN normales por encima de `192.168.137.x` (red compartida / hotspot de Windows)
+/// 3. IP principal de salida hacia la red local
+/// 4. Redes privadas RFC1918 (192.168.x.x, 10.x.x.x, 172.16–31.x.x)
 pub fn list_lan_interfaces(preferred_lan_ip: Option<&str>) -> Vec<LanInterface> {
     let primary_outbound = detect_primary_outbound_ip();
     let preferred = preferred_lan_ip.and_then(|s| s.parse::<Ipv4Addr>().ok());
@@ -73,24 +119,7 @@ pub fn list_lan_interfaces(preferred_lan_ip: Option<&str>) -> Vec<LanInterface> 
         }
     }
 
-    list.sort_by_key(|iface| {
-        let is_pref = preferred == Some(iface.ip);
-        let is_outbound = primary_outbound == Some(iface.ip);
-        let is_rfc1918 = iface.ip.is_private();
-        let rank_prefix = match iface.ip.octets() {
-            [192, 168, _, _] => 0u8,
-            [10, _, _, _] => 1u8,
-            [172, b, _, _] if (16..=31).contains(&b) => 2u8,
-            _ => 3u8,
-        };
-        (!is_pref, !is_outbound, !is_rfc1918, rank_prefix, iface.ip.octets())
-    });
-
-    list.dedup_by_key(|i| i.ip);
-    for (idx, iface) in list.iter_mut().enumerate() {
-        iface.is_primary = idx == 0;
-    }
-
+    sort_lan_interfaces(&mut list, preferred, primary_outbound);
     list
 }
 
@@ -208,5 +237,55 @@ mod tests {
 
         assert!(!is_virtual_adapter("Wi-Fi", "Intel(R) Wi-Fi 6 AX201 160MHz"));
         assert!(!is_virtual_adapter("Ethernet", "Realtek PCIe GbE Family Controller"));
+    }
+
+    #[test]
+    fn deprioritizes_windows_shared_hotspot_subnet_unless_only_or_preferred() {
+        assert!(is_shared_hotspot_ip(Ipv4Addr::new(192, 168, 137, 226)));
+        assert!(!is_shared_hotspot_ip(Ipv4Addr::new(192, 168, 1, 15)));
+        assert_eq!(
+            ipv4_subnet_prefix(Ipv4Addr::new(192, 168, 137, 226)),
+            "192.168.137."
+        );
+
+        let mut list = vec![
+            LanInterface {
+                name: "Ethernet".to_string(),
+                description: "ICS".to_string(),
+                ip: Ipv4Addr::new(192, 168, 137, 1),
+                is_primary: false,
+            },
+            LanInterface {
+                name: "Wi-Fi".to_string(),
+                description: "Intel".to_string(),
+                ip: Ipv4Addr::new(192, 168, 1, 15),
+                is_primary: false,
+            },
+        ];
+        sort_lan_interfaces(&mut list, None, Some(Ipv4Addr::new(192, 168, 137, 1)));
+        assert_eq!(list[0].ip, Ipv4Addr::new(192, 168, 1, 15));
+        assert!(list[0].is_primary);
+        assert_eq!(list[1].ip, Ipv4Addr::new(192, 168, 137, 1));
+        assert!(!list[1].is_primary);
+
+        // Respeta preferencia manual explícita si el usuario la eligió.
+        sort_lan_interfaces(
+            &mut list,
+            Some(Ipv4Addr::new(192, 168, 137, 1)),
+            Some(Ipv4Addr::new(192, 168, 1, 15)),
+        );
+        assert_eq!(list[0].ip, Ipv4Addr::new(192, 168, 137, 1));
+
+        // Si es la única interfaz disponible, la conserva.
+        let mut single = vec![LanInterface {
+            name: "Ethernet".to_string(),
+            description: "ICS".to_string(),
+            ip: Ipv4Addr::new(192, 168, 137, 226),
+            is_primary: false,
+        }];
+        sort_lan_interfaces(&mut single, None, Some(Ipv4Addr::new(192, 168, 137, 226)));
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].ip, Ipv4Addr::new(192, 168, 137, 226));
+        assert!(single[0].is_primary);
     }
 }

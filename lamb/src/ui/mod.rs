@@ -1,5 +1,6 @@
 pub mod autostart;
 pub mod clipboard;
+pub mod firewall;
 #[cfg(windows)]
 pub mod gdiplus;
 pub mod qr_model;
