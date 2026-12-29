@@ -73,6 +73,7 @@ pub struct LambEngine {
     local_summoner_id: RwLock<Option<i64>>,
     local_puuid: RwLock<Option<String>>,
     last_invitations_refresh_ms: AtomicU64,
+    last_hydration_retry_ms: AtomicU64,
     cs_cache: RwLock<ChampSelectCache>,
     last_cs_phase: RwLock<String>,
     notified_turns: RwLock<HashSet<i64>>,
@@ -101,6 +102,7 @@ impl LambEngine {
             local_summoner_id: RwLock::new(None),
             local_puuid: RwLock::new(None),
             last_invitations_refresh_ms: AtomicU64::new(0),
+            last_hydration_retry_ms: AtomicU64::new(0),
             cs_cache: RwLock::new(ChampSelectCache::empty()),
             last_cs_phase: RwLock::new(String::new()),
             notified_turns: RwLock::new(HashSet::new()),
@@ -206,7 +208,31 @@ impl LambEngine {
             }
 
             let _ = self.events_tx.send(DomainEvent::LcuConnected);
+            self.last_hydration_retry_ms.store(0, Ordering::Relaxed);
             self.hydrate_initial_state(&client).await;
+
+            let session_cancel = Arc::new(Notify::new());
+            if self.is_boot_hydration_incomplete().await {
+                let engine_hydrate = Arc::clone(&self);
+                let cancel_hydrate = Arc::clone(&session_cancel);
+                let shutdown_hydrate = Arc::clone(&shutdown);
+                tokio::spawn(async move {
+                    for _ in 0..15 {
+                        tokio::select! {
+                            _ = cancel_hydrate.notified() => break,
+                            _ = shutdown_hydrate.notified() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        }
+                        if !engine_hydrate.is_boot_hydration_incomplete().await {
+                            break;
+                        }
+                        engine_hydrate.ensure_hydrated_if_incomplete().await;
+                        if !engine_hydrate.is_boot_hydration_incomplete().await {
+                            break;
+                        }
+                    }
+                });
+            }
 
             // Sincronización en background de versión Data Dragon para el parche activo.
             let engine_dd = Arc::clone(&self);
@@ -247,6 +273,7 @@ impl LambEngine {
                 }
             }
 
+            session_cancel.notify_waiters();
             ws.close().await;
             {
                 let mut guard = self.active_lcu.write().await;
@@ -891,6 +918,31 @@ impl LambEngine {
             return;
         }
 
+        if uri.starts_with("/lol-game-queues/v1/queues") {
+            self.refresh_queues(client).await;
+            return;
+        }
+
+        if uri == "/lol-gameflow/v1/availability" {
+            self.refresh_queues(client).await;
+            if self.is_boot_hydration_incomplete().await {
+                self.ensure_hydrated_if_incomplete().await;
+            }
+            return;
+        }
+
+        if uri == "/lol-summoner/v1/current-summoner" {
+            if data.is_object() {
+                self.apply_current_summoner(data).await;
+            } else {
+                self.refresh_current_summoner(client).await;
+            }
+            if self.is_boot_hydration_incomplete().await {
+                self.ensure_hydrated_if_incomplete().await;
+            }
+            return;
+        }
+
         if uri == "/lol-lobby/v2/lobby" {
             if event_type == "Delete" {
                 self.update_state(|s| {
@@ -901,6 +953,9 @@ impl LambEngine {
                     true
                 });
                 self.refresh_received_invitations(client, None).await;
+                if self.snapshot().available_queues.is_empty() {
+                    self.refresh_queues(client).await;
+                }
             } else {
                 self.update_state(|s| {
                     let lobby = parse_lobby_state(data, s.lobby.as_ref());
@@ -983,6 +1038,82 @@ impl LambEngine {
 
         if uri == "/lol-perks/v1/pages" || uri == "/lol-perks/v1/currentpage" {
             self.refresh_runes(client).await;
+        }
+    }
+
+    async fn apply_current_summoner(&self, summoner: &Value) {
+        if let Some(id) = summoner.get("summonerId").and_then(Value::as_i64) {
+            if id > 0 {
+                *self.local_summoner_id.write().await = Some(id);
+            }
+        }
+        if let Some(puuid) = summoner.get("puuid").and_then(Value::as_str) {
+            let trimmed = puuid.trim();
+            if !trimmed.is_empty() {
+                *self.local_puuid.write().await = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    async fn refresh_current_summoner(&self, client: &LcuClient) {
+        if let Ok(summoner) = client.get_value("/lol-summoner/v1/current-summoner").await {
+            self.apply_current_summoner(&summoner).await;
+        }
+    }
+
+    async fn refresh_queues(&self, client: &LcuClient) {
+        if let Ok(raw) = client.get_value("/lol-game-queues/v1/queues").await {
+            let parsed = parse_lol_queues(&raw);
+            if !parsed.is_empty() {
+                self.update_state(|s| {
+                    if s.available_queues != parsed {
+                        s.available_queues = parsed;
+                        return true;
+                    }
+                    false
+                });
+            }
+        }
+    }
+
+    async fn is_boot_hydration_incomplete(&self) -> bool {
+        let missing_id = self.local_summoner_id.read().await.is_none();
+        let snap = self.snapshot();
+        missing_id || snap.available_queues.is_empty() || snap.runes.pages.is_empty()
+    }
+
+    /// Reintenta cargar las piezas que pudieron llegar vacías durante el arranque en frío de LoL.
+    /// Es un no-op inmediato cuando la hidratación ya está completa.
+    pub async fn ensure_hydrated_if_incomplete(&self) {
+        let Some(client) = self.active_lcu.read().await.clone() else {
+            return;
+        };
+        if !self.is_boot_hydration_incomplete().await {
+            return;
+        }
+        let now = unix_now_ms();
+        let last = self.last_hydration_retry_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 2_000 {
+            return;
+        }
+        self.last_hydration_retry_ms.store(now, Ordering::Relaxed);
+
+        if self.local_summoner_id.read().await.is_none() {
+            self.refresh_current_summoner(&client).await;
+        }
+
+        let snap = self.snapshot();
+        let need_queues = snap.available_queues.is_empty();
+        let need_runes = snap.runes.pages.is_empty();
+
+        if need_queues {
+            self.refresh_queues(&client).await;
+            if !self.snapshot().available_queues.is_empty() {
+                self.refresh_received_invitations(&client, None).await;
+            }
+        }
+        if need_runes {
+            self.refresh_runes(&client).await;
         }
     }
 

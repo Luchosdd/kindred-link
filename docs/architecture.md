@@ -25,9 +25,12 @@ Este documento registra las decisiones técnicas vigentes de la beta (Fase 1, re
 5. **Backoff pasivo y reescaneo manual:** sondeo cada `2 s` (sube a `5 s` tras varios intentos con LoL cerrado) y endpoint `POST /api/v1/lcu/rescan` para despertar al supervisor al instante desde Lamb o Wolf.
 
 ### 4. Suscripción WebSocket selectiva a la LCU
-En lugar de suscribirse al evento global `OnJsonApiEvent`, Lamb se suscribe únicamente a los 11 eventos WAMP de los dominios necesarios (`MVP_LCU_EVENTS` en `lamb/src/lcu/client.rs`):
+En lugar de suscribirse al evento global `OnJsonApiEvent`, Lamb se suscribe únicamente a los 14 eventos WAMP de los dominios necesarios (`MVP_LCU_EVENTS` en `lamb/src/lcu/client.rs`):
 - `OnJsonApiEvent_lol-gameflow_v1_gameflow-phase`
+- `OnJsonApiEvent_lol-gameflow_v1_availability`
 - `OnJsonApiEvent_lol-gameflow_v1_session`
+- `OnJsonApiEvent_lol-game-queues_v1_queues`
+- `OnJsonApiEvent_lol-summoner_v1_current-summoner`
 - `OnJsonApiEvent_lol-lobby_v2_lobby`
 - `OnJsonApiEvent_lol-lobby_v1_parties`
 - `OnJsonApiEvent_lol-lobby_v2_party`

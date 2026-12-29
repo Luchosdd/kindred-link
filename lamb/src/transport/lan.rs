@@ -244,6 +244,7 @@ async fn state_handler(State(ctx): State<TransportContext>, headers: HeaderMap) 
     if extract_and_verify_bearer(&ctx, &headers).is_none() {
         return unauthorized_response();
     }
+    ctx.engine.ensure_hydrated_if_incomplete().await;
     ctx.engine.refresh_received_invitations_throttled(2_000).await;
     Json(ctx.engine.snapshot()).into_response()
 }

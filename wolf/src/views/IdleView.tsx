@@ -27,7 +27,9 @@ export function IdleView() {
         ? 'Tu partida está esperando reconexión en la PC.'
         : phase === 'WaitingForStats' || phase === 'EndOfGame'
           ? 'Finalizando partida. Tocá «Jugar de nuevo» para volver con tu equipo o elegí otra cola abajo.'
-          : 'Cliente conectado y listo. Elegí una cola de League of Legends para crear un lobby.';
+          : phase === 'None' && queues.length === 0
+            ? 'Cliente de LoL iniciando — esperando a que se habiliten las colas de juego…'
+            : 'Cliente conectado y listo. Elegí una cola de League of Legends para crear un lobby.';
 
   const isPostGame =
     Boolean(state?.lcuConnected) && (phase === 'EndOfGame' || phase === 'WaitingForStats');

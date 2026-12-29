@@ -14,7 +14,10 @@ use tokio_tungstenite::{connect_async_tls_with_config, Connector, MaybeTlsStream
 /// Nunca usar `OnJsonApiEvent` global para minimizar el uso de CPU y ruido.
 pub const MVP_LCU_EVENTS: &[&str] = &[
     "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase",
+    "OnJsonApiEvent_lol-gameflow_v1_availability",
     "OnJsonApiEvent_lol-gameflow_v1_session",
+    "OnJsonApiEvent_lol-game-queues_v1_queues",
+    "OnJsonApiEvent_lol-summoner_v1_current-summoner",
     "OnJsonApiEvent_lol-lobby_v2_lobby",
     "OnJsonApiEvent_lol-lobby_v1_parties",
     "OnJsonApiEvent_lol-lobby_v2_party",
