@@ -203,6 +203,7 @@ impl DDragonCache {
             .ok_or(DDragonError::NoVersion)?;
 
         *self.resolved_version.write().await = Some(chosen.clone());
+        prune_old_patch_dirs(&self.cache_root, &chosen);
         Ok(chosen)
     }
 
@@ -657,6 +658,30 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), DDragonError> {
     Ok(())
 }
 
+fn prune_old_patch_dirs(cache_root: &Path, active_version: &str) {
+    let trimmed = active_version.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(cache_root) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name != "shared" && name != trimmed {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,5 +739,35 @@ mod tests {
             pick_matching_version(&versions, Some("99.1.0")),
             Some("16.25.1".to_string())
         );
+    }
+
+    #[test]
+    fn prunes_old_patch_dirs_while_keeping_active_and_shared() {
+        let dir = std::env::temp_dir().join(format!(
+            "kindred_link_ddragon_prune_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let old_file = dir.join("16.23.1").join("data").join("es_MX").join("champion.json");
+        let active_file = dir.join("16.24.1").join("data").join("es_MX").join("champion.json");
+        let shared_file = dir.join("shared").join("img").join("perk-images").join("test.png");
+        let versions_file = dir.join("versions.json");
+
+        for p in [&old_file, &active_file, &shared_file, &versions_file] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"ok").unwrap();
+        }
+
+        prune_old_patch_dirs(&dir, "16.24.1");
+
+        assert!(!dir.join("16.23.1").exists());
+        assert!(active_file.exists());
+        assert!(shared_file.exists());
+        assert!(versions_file.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
