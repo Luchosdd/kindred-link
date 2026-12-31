@@ -200,8 +200,8 @@ export function RunePicker({ championId = 0, position = '', isAram = false }: Ru
 
           {inChampSelect && includeSpells && hasRecSpells && (
             <div class="flash-pref-row">
-              <span class="kv-label">Destello (Flash)</span>
-              <div class="segmented-control" role="group" aria-label="Tecla de Destello">
+              <span class="kv-label">Tecla de Flash</span>
+              <div class="segmented-control" role="group" aria-label="Tecla de Flash">
                 {(['auto', 'd', 'f'] as const).map((opt) => (
                   <button
                     key={opt}

@@ -93,10 +93,10 @@ export function LegalModal({ onClose }: LegalModalProps) {
           <div class="feedback-settings">
             <div class="flash-pref-row">
               <div>
-                <div class="kv-label">Tecla de Destello (Flash)</div>
+                <div class="kv-label">Tecla de Flash</div>
                 <p class="muted">Para páginas recomendadas (sincronizado con Lamb)</p>
               </div>
-              <div class="segmented-control" role="group" aria-label="Tecla de Destello">
+              <div class="segmented-control" role="group" aria-label="Tecla de Flash">
                 {(['auto', 'd', 'f'] as const).map((opt) => {
                   const active = (state?.flashSlot ?? 'auto') === opt;
                   return (

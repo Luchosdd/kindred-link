@@ -1988,7 +1988,7 @@ unsafe fn render_settings_view(
         9.0,
     );
 
-    // Tarjeta 2: Preferencias de LoL (Tecla de Destello / Flash)
+    // Tarjeta 2: Preferencias de LoL (Tecla de Flash)
     let pref_y = 210;
     let pref_h = 84;
     draw_card(gp, margin, pref_y, card_w, pref_h, C_SURFACE, C_BORDER, sc);
@@ -2008,7 +2008,7 @@ unsafe fn render_settings_view(
     SetTextColor(hdc, to_colorref(C_INK));
     draw_text_left(
         hdc,
-        "Tecla de Destello",
+        "Tecla de Flash",
         scale_px(margin + pad, sc),
         scale_px(pref_y + 32, sc),
         scale_px(margin + card_w - pad - 134, sc),
@@ -2019,7 +2019,7 @@ unsafe fn render_settings_view(
     SetTextColor(hdc, to_colorref(C_MUTED));
     draw_text_wrap(
         hdc,
-        "Flash en runas recomendadas",
+        "En runas recomendadas",
         scale_px(margin + pad, sc),
         scale_px(pref_y + 50, sc),
         scale_px(margin + card_w - pad - 134, sc),
