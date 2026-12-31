@@ -1,13 +1,16 @@
+use crate::config::FlashSlot;
 use crate::core::activity::{ActivityEntry, ActivityLog, ActivityOutcome};
 use crate::core::commands::{ClientCommand, SwapAction};
 use crate::core::events::DomainEvent;
 use crate::core::state::{
-    is_active_invitation_state, is_arena_mode, parse_champ_select_state, parse_chat_messages,
-    parse_friend_name_maps, parse_friends_list, parse_lobby_state, parse_lol_queues,
-    parse_party_invitations, parse_queue_penalties, parse_ready_check_state,
-    parse_received_invitations, parse_recommended_pages, parse_runes_state, parse_skin_carousel,
-    unix_now_ms, ChampSelectAction, ChampSelectMeta, ChampSelectSkinsResponse, FriendSummary,
-    GameflowPhase, KindredState, ReadOnlyChatResponse, RecommendedRunePage, SwapKind,
+    extract_inline_lobby_member_names, is_active_invitation_state, is_arena_mode,
+    order_recommended_spells, parse_champ_select_state, parse_chat_messages,
+    parse_friend_name_maps, parse_friend_short_name_maps, parse_friends_list,
+    parse_lobby_state_with_names, parse_lol_queues, parse_party_invitations,
+    parse_queue_penalties, parse_ready_check_state, parse_received_invitations,
+    parse_recommended_pages, parse_runes_state, parse_skin_carousel, unix_now_ms,
+    ChampSelectAction, ChampSelectMeta, ChampSelectSkinsResponse, FriendSummary, GameflowPhase,
+    KindredState, ReadOnlyChatResponse, RecommendedRunePage, SwapKind,
 };
 use crate::ddragon::cache::DDragonCache;
 use crate::lcu::client::{LcuClient, LcuError, LcuWsClient, MVP_LCU_EVENTS};
@@ -72,6 +75,8 @@ pub struct LambEngine {
     active_lcu: RwLock<Option<LcuClient>>,
     local_summoner_id: RwLock<Option<i64>>,
     local_puuid: RwLock<Option<String>>,
+    lobby_names_by_id: RwLock<HashMap<i64, String>>,
+    lobby_names_by_puuid: RwLock<HashMap<String, String>>,
     last_invitations_refresh_ms: AtomicU64,
     last_hydration_retry_ms: AtomicU64,
     cs_cache: RwLock<ChampSelectCache>,
@@ -86,9 +91,10 @@ impl LambEngine {
     pub fn new(
         custom_install_path: Option<PathBuf>,
         locale: String,
+        flash_slot: FlashSlot,
         ddragon: Arc<DDragonCache>,
     ) -> Arc<Self> {
-        let initial = KindredState::disconnected(locale);
+        let initial = KindredState::disconnected(locale, flash_slot);
         let (state_tx, _) = watch::channel(initial);
         let (events_tx, _) = broadcast::channel(64);
 
@@ -101,6 +107,8 @@ impl LambEngine {
             active_lcu: RwLock::new(None),
             local_summoner_id: RwLock::new(None),
             local_puuid: RwLock::new(None),
+            lobby_names_by_id: RwLock::new(HashMap::new()),
+            lobby_names_by_puuid: RwLock::new(HashMap::new()),
             last_invitations_refresh_ms: AtomicU64::new(0),
             last_hydration_retry_ms: AtomicU64::new(0),
             cs_cache: RwLock::new(ChampSelectCache::empty()),
@@ -136,6 +144,18 @@ impl LambEngine {
 
     pub fn snapshot(&self) -> KindredState {
         self.state_tx.borrow().clone()
+    }
+
+    pub fn set_flash_slot(&self, slot: FlashSlot) -> KindredState {
+        self.update_state(|s| {
+            if s.flash_slot != slot {
+                s.flash_slot = slot;
+                true
+            } else {
+                false
+            }
+        });
+        self.snapshot()
     }
 
     pub fn subscribe_state(&self) -> watch::Receiver<KindredState> {
@@ -286,6 +306,8 @@ impl LambEngine {
             self.last_cs_phase.write().await.clear();
             *self.local_summoner_id.write().await = None;
             *self.local_puuid.write().await = None;
+            self.lobby_names_by_id.write().await.clear();
+            self.lobby_names_by_puuid.write().await.clear();
             self.notified_turns.write().await.clear();
             *self.last_ready_check_active.write().await = false;
 
@@ -566,6 +588,7 @@ impl LambEngine {
                 client
                     .delete_value("/lol-lobby/v2/lobby/matchmaking/search")
                     .await?;
+                self.refresh_lobby(&client).await;
                 self.refresh_search(&client).await;
                 self.refresh_phase(&client).await;
             }
@@ -725,14 +748,25 @@ impl LambEngine {
                 self.refresh_runes(&client).await;
 
                 if let Some(spells) = summoner_spell_ids {
+                    let snap = self.snapshot();
                     if spells.len() == 2
                         && spells[0] > 0
                         && spells[1] > 0
-                        && self.snapshot().phase == GameflowPhase::ChampSelect
+                        && snap.phase == GameflowPhase::ChampSelect
                     {
+                        let current_spells = snap
+                            .champ_select
+                            .as_ref()
+                            .and_then(|cs| cs.my_team.iter().find(|p| p.is_local_player))
+                            .map(|p| (p.spell1_id, p.spell2_id));
+                        let ordered = order_recommended_spells(
+                            [spells[0], spells[1]],
+                            snap.flash_slot,
+                            current_spells,
+                        );
                         let body = json!({
-                            "spell1Id": spells[0],
-                            "spell2Id": spells[1],
+                            "spell1Id": ordered[0],
+                            "spell2Id": ordered[1],
                         });
                         let _ = client
                             .patch_value("/lol-champ-select/v1/session/my-selection", Some(&body))
@@ -957,14 +991,7 @@ impl LambEngine {
                     self.refresh_queues(client).await;
                 }
             } else {
-                self.update_state(|s| {
-                    let lobby = parse_lobby_state(data, s.lobby.as_ref());
-                    if lobby.queue_id > 0 && s.phase == GameflowPhase::None {
-                        s.phase = GameflowPhase::Lobby;
-                    }
-                    s.lobby = Some(lobby);
-                    true
-                });
+                self.apply_lobby_raw(client, data).await;
             }
             return;
         }
@@ -1138,22 +1165,108 @@ impl LambEngine {
         }
     }
 
+    async fn hydrate_lobby_names(&self, client: &LcuClient, lobby_raw: &Value) {
+        let inline = extract_inline_lobby_member_names(lobby_raw);
+        {
+            let mut by_id = self.lobby_names_by_id.write().await;
+            let mut by_puuid = self.lobby_names_by_puuid.write().await;
+            by_id.extend(inline.by_id);
+            by_puuid.extend(inline.by_puuid);
+        }
+
+        let mut missing: Vec<(i64, String)> = {
+            let by_id = self.lobby_names_by_id.read().await;
+            let by_puuid = self.lobby_names_by_puuid.read().await;
+            inline
+                .unresolved
+                .into_iter()
+                .filter(|(sid, puuid)| {
+                    !((*sid > 0 && by_id.contains_key(sid))
+                        || (!puuid.is_empty() && by_puuid.contains_key(puuid)))
+                })
+                .collect()
+        };
+
+        if missing.is_empty() {
+            return;
+        }
+
+        if let Ok(friends_raw) = client.get_value("/lol-chat/v1/friends").await {
+            let (f_ids, f_puuids) = parse_friend_short_name_maps(&friends_raw);
+            let mut by_id = self.lobby_names_by_id.write().await;
+            let mut by_puuid = self.lobby_names_by_puuid.write().await;
+            by_id.extend(f_ids);
+            by_puuid.extend(f_puuids);
+            missing.retain(|(sid, puuid)| {
+                !((*sid > 0 && by_id.contains_key(sid))
+                    || (!puuid.is_empty() && by_puuid.contains_key(puuid)))
+            });
+        }
+
+        for (sid, puuid) in missing {
+            let summoner_raw = if sid > 0 {
+                client
+                    .get_value(&format!("/lol-summoner/v1/summoners/{sid}"))
+                    .await
+                    .ok()
+            } else if !puuid.is_empty() {
+                let encoded = percent_encode_path_segment(&puuid);
+                client
+                    .get_value(&format!("/lol-summoner/v2/summoners/puuid/{encoded}"))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
+            if let Some(raw) = summoner_raw {
+                let resolved = ["gameName", "displayName", "summonerName"]
+                    .iter()
+                    .find_map(|k| raw.get(*k).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                if let Some(name) = resolved {
+                    if sid > 0 {
+                        self.lobby_names_by_id.write().await.insert(sid, name.clone());
+                    }
+                    if !puuid.is_empty() {
+                        self.lobby_names_by_puuid.write().await.insert(puuid, name);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn apply_lobby_raw(&self, client: &LcuClient, raw: &Value) {
+        if let Some(id) = raw.pointer("/localMember/summonerId").and_then(Value::as_i64) {
+            if id > 0 {
+                *self.local_summoner_id.write().await = Some(id);
+            }
+        }
+        if let Some(puuid) = raw.pointer("/localMember/puuid").and_then(Value::as_str) {
+            let trimmed = puuid.trim();
+            if !trimmed.is_empty() {
+                *self.local_puuid.write().await = Some(trimmed.to_string());
+            }
+        }
+        self.hydrate_lobby_names(client, raw).await;
+        let by_id = self.lobby_names_by_id.read().await.clone();
+        let by_puuid = self.lobby_names_by_puuid.read().await.clone();
+        self.update_state(|s| {
+            let lobby = parse_lobby_state_with_names(raw, s.lobby.as_ref(), &by_id, &by_puuid);
+            if lobby.queue_id > 0 && s.phase == GameflowPhase::None {
+                s.phase = GameflowPhase::Lobby;
+            }
+            s.lobby = Some(lobby);
+            true
+        });
+    }
+
     async fn refresh_lobby(&self, client: &LcuClient) {
         match client.get_value("/lol-lobby/v2/lobby").await {
             Ok(raw) => {
-                if let Some(id) = raw.pointer("/localMember/summonerId").and_then(Value::as_i64) {
-                    if id > 0 {
-                        *self.local_summoner_id.write().await = Some(id);
-                    }
-                }
-                self.update_state(|s| {
-                    let lobby = parse_lobby_state(&raw, s.lobby.as_ref());
-                    if lobby.queue_id > 0 && s.phase == GameflowPhase::None {
-                        s.phase = GameflowPhase::Lobby;
-                    }
-                    s.lobby = Some(lobby);
-                    true
-                });
+                self.apply_lobby_raw(client, &raw).await;
             }
             Err(LcuError::HttpStatus { status, .. }) if status.as_u16() == 404 => {
                 self.update_state(|s| {
@@ -1742,6 +1855,7 @@ impl LambEngine {
             } else {
                 (ty.eq_ignore_ascii_case("customGame")
                     || ty.eq_ignore_ascii_case("groupChat")
+                    || ty.eq_ignore_ascii_case("party")
                     || id.contains("@lol-pre-game.")
                     || id.contains("@lvl."))
                     .then(|| id.to_string())
@@ -1755,21 +1869,45 @@ impl LambEngine {
             });
         };
 
-        let mut lobby_names: HashMap<i64, String> = HashMap::new();
-        if !is_champ_select {
-            if let Ok(friends_raw) = client.get_value("/lol-chat/v1/friends").await {
-                for f in parse_friends_list(&friends_raw) {
-                    lobby_names.insert(f.summoner_id, f.game_name);
+        let (names_by_id, names_by_puuid) = if is_champ_select {
+            // Anonimización estricta en Champ Select: nunca cruzar nombres ni PUUIDs.
+            (HashMap::new(), HashMap::new())
+        } else {
+            if self.lobby_names_by_id.read().await.is_empty()
+                && self.lobby_names_by_puuid.read().await.is_empty()
+            {
+                if let Ok(lobby_raw) = client.get_value("/lol-lobby/v2/lobby").await {
+                    self.hydrate_lobby_names(&client, &lobby_raw).await;
                 }
             }
-        }
+            let mut by_id = self.lobby_names_by_id.read().await.clone();
+            let mut by_puuid = self.lobby_names_by_puuid.read().await.clone();
+            if let Ok(friends_raw) = client.get_value("/lol-chat/v1/friends").await {
+                let (f_ids, f_puuids) = parse_friend_short_name_maps(&friends_raw);
+                for (k, v) in f_ids {
+                    by_id.entry(k).or_insert(v);
+                }
+                for (k, v) in f_puuids {
+                    by_puuid.entry(k).or_insert(v);
+                }
+            }
+            (by_id, by_puuid)
+        };
 
         let encoded_id = percent_encode_path_segment(&id);
         let msgs_raw = client
             .get_value(&format!("/lol-chat/v1/conversations/{encoded_id}/messages"))
             .await?;
         let local_id = *self.local_summoner_id.read().await;
-        let messages = parse_chat_messages(&msgs_raw, local_id, is_champ_select, &lobby_names);
+        let local_puuid = self.local_puuid.read().await.clone();
+        let messages = parse_chat_messages(
+            &msgs_raw,
+            local_id,
+            local_puuid.as_deref(),
+            is_champ_select,
+            &names_by_id,
+            &names_by_puuid,
+        );
 
         Ok(ReadOnlyChatResponse {
             available: true,

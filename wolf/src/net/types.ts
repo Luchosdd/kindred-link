@@ -130,6 +130,13 @@ export interface ReadOnlyChatResponse {
   messages: ChatMessageItem[];
 }
 
+export interface LobbyMemberSummary {
+  name: string;
+  isLeader: boolean;
+  isLocalPlayer: boolean;
+  ready: boolean;
+}
+
 export interface LobbyState {
   queueId: number;
   gameMode: string;
@@ -143,6 +150,7 @@ export interface LobbyState {
   estimatedQueueSecs: number | null;
   memberCount: number;
   readyMemberCount: number;
+  members?: LobbyMemberSummary[];
   firstPosition: string;
   secondPosition: string;
   swiftplaySlots: SwiftplaySlot[];
@@ -243,6 +251,8 @@ export interface RunesState {
   pages: RunePageSummary[];
 }
 
+export type FlashSlot = 'auto' | 'd' | 'f';
+
 export interface KindredState {
   seq: number;
   serverTimeMs: number;
@@ -250,6 +260,7 @@ export interface KindredState {
   clientVersion: string | null;
   ddragonVersion: string | null;
   locale: string;
+  flashSlot?: FlashSlot;
   phase: GameflowPhase;
   availableQueues: QueueOption[];
   receivedInvitations: ReceivedInvitation[];

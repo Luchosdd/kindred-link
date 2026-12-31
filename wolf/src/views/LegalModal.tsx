@@ -10,6 +10,7 @@ import {
   revokeLinkedDevice,
   sessionAuth,
   unpairDevice,
+  updateFlashSlot,
 } from '../store/session';
 import {
   hapticEnabled,
@@ -87,6 +88,33 @@ export function LegalModal({ onClose }: LegalModalProps) {
             </button>
           </div>
         </div>
+
+        {auth && (
+          <div class="feedback-settings">
+            <div class="flash-pref-row">
+              <div>
+                <div class="kv-label">Tecla de Destello (Flash)</div>
+                <p class="muted">Para páginas recomendadas (sincronizado con Lamb)</p>
+              </div>
+              <div class="segmented-control" role="group" aria-label="Tecla de Destello">
+                {(['auto', 'd', 'f'] as const).map((opt) => {
+                  const active = (state?.flashSlot ?? 'auto') === opt;
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      class={`segmented-btn ${active ? 'active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => void updateFlashSlot(opt)}
+                    >
+                      {opt === 'auto' ? 'Auto' : opt.toUpperCase()}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
 
         <div class="install-modal-block">
           <div class="install-modal-header">

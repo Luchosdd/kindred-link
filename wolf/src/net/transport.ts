@@ -4,6 +4,7 @@ import type {
   ConnectionStatus,
   DDragonCatalog,
   DevicesListResponse,
+  FlashSlot,
   FriendSummary,
   KindredState,
   LcuRescanResponse,
@@ -32,6 +33,7 @@ export interface TransportClient {
   disconnect(): void;
   resyncNow(reason: string, options?: { force?: boolean }): Promise<void>;
   sendCommand(cmd: ClientCommand): Promise<KindredState>;
+  updatePreferences(prefs: { flashSlot: FlashSlot }): Promise<KindredState>;
   fetchCatalog(): Promise<DDragonCatalog>;
   fetchDevices(): Promise<DevicesListResponse>;
   revokeDevice(deviceId: string): Promise<void>;

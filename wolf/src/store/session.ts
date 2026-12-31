@@ -8,6 +8,7 @@ import {
   type CommandGuard,
   type ConnectionStatus,
   type DDragonCatalog,
+  type FlashSlot,
   type FriendSummary,
   type KindredState,
   type PairedDeviceSummary,
@@ -307,6 +308,25 @@ export async function dispatchCommand(cmd: ClientCommand, guard?: CommandGuard):
     return false;
   } finally {
     pendingCommand.value = null;
+  }
+}
+
+export async function updateFlashSlot(slot: FlashSlot): Promise<boolean> {
+  if (!sessionAuth.value) {
+    return false;
+  }
+  if (isStale.value) {
+    showNotice('warn', 'Reconectando con Lamb — esperá un instante antes de cambiar.');
+    void triggerManualResync();
+    return false;
+  }
+  try {
+    await getOrCreateTransport().updatePreferences({ flashSlot: slot });
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : FRIENDLY_MESSAGES.noLambConnection;
+    showNotice('error', msg);
+    return false;
   }
 }
 

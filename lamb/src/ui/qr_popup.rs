@@ -1,4 +1,4 @@
-use crate::config::{save_config, AppConfig};
+use crate::config::{save_config, AppConfig, FlashSlot};
 use crate::core::activity::{ActivityEntry, ActivityOutcome};
 use crate::core::engine::LambEngine;
 use crate::core::state::{unix_now_ms, GameflowPhase};
@@ -111,6 +111,7 @@ enum HitAction {
     RescanLol,
     ToggleLog,
     ToggleAutostart,
+    SetFlashSlot(FlashSlot),
     CheckUpdate,
     InstallUpdate,
     OpenHelp,
@@ -149,6 +150,7 @@ struct SceneData<'a> {
     firewall_feedback: Option<(String, bool)>,
     pairing_banner: Option<String>,
     autostart_on: bool,
+    flash_slot: FlashSlot,
     update_state: &'a UpdateUiState,
     hovered: Option<HitAction>,
     pressed: Option<HitAction>,
@@ -665,6 +667,23 @@ unsafe fn handle_action(hwnd: HWND, ctx: &mut PopupContext, action: HitAction) {
             let _ = autostart::set_autostart_enabled(next);
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
+        HitAction::SetFlashSlot(slot) => {
+            let saved = if let Ok(mut cfg) = ctx.config.write() {
+                cfg.flash_slot = slot;
+                Some(cfg.clone())
+            } else {
+                None
+            };
+            if let Some(cfg_clone) = saved {
+                let _ = save_config(&ctx.data_dir, &cfg_clone);
+            }
+            ctx.engine.set_flash_slot(slot);
+            ctx.engine.record_activity(
+                format!("Lamb: Flash en {}", slot.label_es()),
+                ActivityOutcome::Info,
+            );
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
         HitAction::CheckUpdate => {
             let can_start = if let Ok(mut st) = ctx.update_state.lock() {
                 if matches!(*st, UpdateUiState::Checking | UpdateUiState::Downloading) {
@@ -873,6 +892,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     firewall_feedback: fw_fb,
                     pairing_banner: banner,
                     autostart_on: autostart::is_autostart_enabled(),
+                    flash_slot: snap.flash_slot,
                     update_state: &upd,
                     hovered: ctx.hovered,
                     pressed: ctx.pressed,
@@ -1842,8 +1862,8 @@ unsafe fn render_settings_view(
     let body_font = create_ui_font(scale_px(12, sc), FW_NORMAL as i32, "Segoe UI");
 
     // Tarjeta 1: Sistema (Iniciar con Windows + Firewall en 1 clic)
-    let sys_y = 68;
-    let sys_h = 152;
+    let sys_y = 64;
+    let sys_h = 136;
     draw_card(gp, margin, sys_y, card_w, sys_h, C_SURFACE, C_BORDER, sc);
 
     let old = SelectObject(hdc, section_font as _);
@@ -1852,9 +1872,9 @@ unsafe fn render_settings_view(
         hdc,
         "Sistema",
         scale_px(margin + pad, sc),
-        scale_px(sys_y + 10, sc),
+        scale_px(sys_y + 9, sc),
         scale_px(margin + card_w - pad, sc),
-        scale_px(sys_y + 28, sc),
+        scale_px(sys_y + 25, sc),
     );
 
     SelectObject(hdc, row_title_font as _);
@@ -1863,25 +1883,25 @@ unsafe fn render_settings_view(
         hdc,
         "Iniciar con Windows",
         scale_px(margin + pad, sc),
-        scale_px(sys_y + 36, sc),
-        scale_px(margin + card_w - pad - 58, sc),
-        scale_px(sys_y + 56, sc),
+        scale_px(sys_y + 30, sc),
+        scale_px(margin + card_w - pad - 56, sc),
+        scale_px(sys_y + 49, sc),
     );
 
     SelectObject(hdc, body_font as _);
     SetTextColor(hdc, to_colorref(C_MUTED));
     draw_text_wrap(
         hdc,
-        "Abrir en bandeja al iniciar Windows",
+        "Abrir en bandeja al iniciar",
         scale_px(margin + pad, sc),
-        scale_px(sys_y + 56, sc),
-        scale_px(margin + card_w - pad - 58, sc),
-        scale_px(sys_y + 82, sc),
+        scale_px(sys_y + 49, sc),
+        scale_px(margin + card_w - pad - 56, sc),
+        scale_px(sys_y + 68, sc),
     );
 
     // Toggle / Switch redondeado antialiasado
     let sw_x = margin + card_w - pad - 44;
-    let sw_y = sys_y + 46;
+    let sw_y = sys_y + 38;
     let sw_hovered = s.hovered == Some(HitAction::ToggleAutostart);
     let track_color = if s.autostart_on {
         if sw_hovered { C_PRIMARY_HOVER } else { C_PRIMARY }
@@ -1910,18 +1930,18 @@ unsafe fn render_settings_view(
         action: HitAction::ToggleAutostart,
         rect: RECT {
             left: scale_px(margin + pad, sc),
-            top: scale_px(sys_y + 32, sc),
+            top: scale_px(sys_y + 27, sc),
             right: scale_px(margin + card_w - pad, sc),
-            bottom: scale_px(sys_y + 84, sc),
+            bottom: scale_px(sys_y + 70, sc),
         },
     });
 
     // Divisor y fila de Firewall de Windows
     gp.draw_line(
         scale_f((margin + pad) as f32, sc),
-        scale_f((sys_y + 86) as f32, sc),
+        scale_f((sys_y + 72) as f32, sc),
         scale_f((margin + card_w - pad) as f32, sc),
-        scale_f((sys_y + 86) as f32, sc),
+        scale_f((sys_y + 72) as f32, sc),
         C_DIVIDER,
         1.0,
     );
@@ -1932,24 +1952,24 @@ unsafe fn render_settings_view(
         hdc,
         "Firewall de Windows",
         scale_px(margin + pad, sc),
-        scale_px(sys_y + 96, sc),
-        scale_px(margin + card_w - pad - 98, sc),
-        scale_px(sys_y + 116, sc),
+        scale_px(sys_y + 80, sc),
+        scale_px(margin + card_w - pad - 94, sc),
+        scale_px(sys_y + 98, sc),
     );
 
     SelectObject(hdc, body_font as _);
     let (fw_sub, fw_sub_color) = match &s.firewall_feedback {
         Some((msg, ok)) => (msg.as_str(), if *ok { C_OK_TEXT } else { C_DANGER_INK }),
-        None => ("Permitir puerto LAN en Privada y Pública", C_MUTED),
+        None => ("Permitir puerto LAN (Privada/Pública)", C_MUTED),
     };
     SetTextColor(hdc, to_colorref(fw_sub_color));
     draw_text_wrap(
         hdc,
         fw_sub,
         scale_px(margin + pad, sc),
-        scale_px(sys_y + 116, sc),
-        scale_px(margin + card_w - pad - 98, sc),
-        scale_px(sys_y + 148, sc),
+        scale_px(sys_y + 98, sc),
+        scale_px(margin + card_w - pad - 94, sc),
+        scale_px(sys_y + 130, sc),
     );
 
     draw_button(
@@ -1958,23 +1978,134 @@ unsafe fn render_settings_view(
         s,
         hits,
         HitAction::AllowFirewall,
-        margin + card_w - pad - 88,
-        sys_y + 104,
-        88,
-        30,
+        margin + card_w - pad - 84,
+        sys_y + 88,
+        84,
+        28,
         "Permitir",
         BtnStyle::Secondary,
         12,
         9.0,
     );
 
-    // Tarjeta 2: Actualizaciones (alto ajustado al contenido sin espacio vacío muerto)
-    let upd_y = 232;
+    // Tarjeta 2: Preferencias de LoL (Tecla de Destello / Flash)
+    let pref_y = 210;
+    let pref_h = 84;
+    draw_card(gp, margin, pref_y, card_w, pref_h, C_SURFACE, C_BORDER, sc);
+
+    SelectObject(hdc, section_font as _);
+    SetTextColor(hdc, to_colorref(C_MUTED));
+    draw_text_left(
+        hdc,
+        "Preferencias de LoL",
+        scale_px(margin + pad, sc),
+        scale_px(pref_y + 9, sc),
+        scale_px(margin + card_w - pad, sc),
+        scale_px(pref_y + 25, sc),
+    );
+
+    SelectObject(hdc, row_title_font as _);
+    SetTextColor(hdc, to_colorref(C_INK));
+    draw_text_left(
+        hdc,
+        "Tecla de Destello",
+        scale_px(margin + pad, sc),
+        scale_px(pref_y + 32, sc),
+        scale_px(margin + card_w - pad - 134, sc),
+        scale_px(pref_y + 50, sc),
+    );
+
+    SelectObject(hdc, body_font as _);
+    SetTextColor(hdc, to_colorref(C_MUTED));
+    draw_text_wrap(
+        hdc,
+        "Flash en runas recomendadas",
+        scale_px(margin + pad, sc),
+        scale_px(pref_y + 50, sc),
+        scale_px(margin + card_w - pad - 134, sc),
+        scale_px(pref_y + 78, sc),
+    );
+
+    // Control segmentado antialiasado: [Auto | D | F]
+    let seg_x = margin + card_w - pad - 126;
+    let seg_y = pref_y + 38;
+    let seg_w = 126;
+    let seg_h = 30;
+    gp.fill_and_stroke_round_rect(
+        scale_f(seg_x as f32, sc),
+        scale_f(seg_y as f32, sc),
+        scale_f(seg_w as f32, sc),
+        scale_f(seg_h as f32, sc),
+        scale_f(9.0, sc),
+        C_BG,
+        C_BORDER,
+        1.0,
+    );
+
+    let seg_font = create_ui_font(scale_px(12, sc), FW_MEDIUM as i32, "Segoe UI");
+    SelectObject(hdc, seg_font as _);
+    let segments = [
+        (FlashSlot::Auto, "Auto", seg_x + 2, 54),
+        (FlashSlot::D, "D", seg_x + 56, 34),
+        (FlashSlot::F, "F", seg_x + 90, 34),
+    ];
+    for (slot, label, sx, sw) in segments {
+        let sy = seg_y + 2;
+        let sh = seg_h - 4;
+        let action = HitAction::SetFlashSlot(slot);
+        let active = s.flash_slot == slot;
+        let hovered = s.hovered == Some(action);
+        if active {
+            let fill = if hovered { C_PRIMARY_HOVER } else { C_PRIMARY };
+            gp.fill_round_rect(
+                scale_f(sx as f32, sc),
+                scale_f(sy as f32, sc),
+                scale_f(sw as f32, sc),
+                scale_f(sh as f32, sc),
+                scale_f(7.0, sc),
+                fill,
+            );
+            SetTextColor(hdc, to_colorref(C_WHITE));
+        } else {
+            if hovered {
+                gp.fill_round_rect(
+                    scale_f(sx as f32, sc),
+                    scale_f(sy as f32, sc),
+                    scale_f(sw as f32, sc),
+                    scale_f(sh as f32, sc),
+                    scale_f(7.0, sc),
+                    C_SURFACE,
+                );
+            }
+            SetTextColor(hdc, to_colorref(if hovered { C_INK } else { C_MUTED }));
+        }
+        draw_text_center(
+            hdc,
+            label,
+            scale_px(sx, sc),
+            scale_px(sy, sc),
+            scale_px(sx + sw, sc),
+            scale_px(sy + sh, sc),
+        );
+        hits.push(HitRegion {
+            action,
+            rect: RECT {
+                left: scale_px(sx, sc),
+                top: scale_px(sy, sc),
+                right: scale_px(sx + sw, sc),
+                bottom: scale_px(sy + sh, sc),
+            },
+        });
+    }
+    DeleteObject(seg_font as _);
+
+    // Tarjeta 3: Actualizaciones (alto ajustado al contenido sin espacio vacío muerto)
+    let upd_y = 304;
     let show_install = matches!(
         s.update_state,
         UpdateUiState::Available(_) | UpdateUiState::Downloading
     );
-    let upd_h = if show_install { 198 } else { 150 };
+    let upd_h = if show_install { 174 } else { 130 };
     draw_card(gp, margin, upd_y, card_w, upd_h, C_SURFACE, C_BORDER, sc);
 
     SelectObject(hdc, section_font as _);
@@ -1983,9 +2114,9 @@ unsafe fn render_settings_view(
         hdc,
         "Actualizaciones",
         scale_px(margin + pad, sc),
-        scale_px(upd_y + 12, sc),
+        scale_px(upd_y + 10, sc),
         scale_px(margin + card_w - pad, sc),
-        scale_px(upd_y + 30, sc),
+        scale_px(upd_y + 26, sc),
     );
 
     SelectObject(hdc, row_title_font as _);
@@ -1995,9 +2126,9 @@ unsafe fn render_settings_view(
         hdc,
         &installed,
         scale_px(margin + pad, sc),
-        scale_px(upd_y + 38, sc),
+        scale_px(upd_y + 32, sc),
         scale_px(margin + card_w - pad, sc),
-        scale_px(upd_y + 58, sc),
+        scale_px(upd_y + 50, sc),
     );
 
     let (status_text, status_color) = match s.update_state {
@@ -2030,9 +2161,9 @@ unsafe fn render_settings_view(
         hdc,
         &status_text,
         scale_px(margin + pad, sc),
-        scale_px(upd_y + 60, sc),
+        scale_px(upd_y + 52, sc),
         scale_px(margin + card_w - pad, sc),
-        scale_px(upd_y + 92, sc),
+        scale_px(upd_y + 78, sc),
     );
 
     let check_label = if matches!(s.update_state, UpdateUiState::Checking) {
@@ -2047,9 +2178,9 @@ unsafe fn render_settings_view(
         hits,
         HitAction::CheckUpdate,
         margin + pad,
-        upd_y + 98,
+        upd_y + 82,
         card_w - pad * 2,
-        38,
+        36,
         check_label,
         BtnStyle::Secondary,
         13,
@@ -2069,9 +2200,9 @@ unsafe fn render_settings_view(
             hits,
             HitAction::InstallUpdate,
             margin + pad,
-            upd_y + 146,
+            upd_y + 126,
             card_w - pad * 2,
-            38,
+            36,
             &install_label,
             BtnStyle::Primary,
             13,
@@ -2086,9 +2217,9 @@ unsafe fn render_settings_view(
         hdc,
         "kindred-link · 100 % LAN · Sin telemetría",
         scale_px(margin, sc),
-        scale_px(476, sc),
+        scale_px(486, sc),
         scale_px(margin + card_w, sc),
-        scale_px(498, sc),
+        scale_px(506, sc),
     );
 
     SelectObject(hdc, old);
@@ -2512,6 +2643,11 @@ mod tests {
             },
         ];
         let idle_upd = UpdateUiState::Idle;
+        let avail_upd = UpdateUiState::Available(ReleaseInfo {
+            version: "0.2.0".to_string(),
+            tag_name: "v0.2.0".to_string(),
+            download_url: "https://github.com/Luchosdd/kindred-link/releases/download/v0.2.0/lamb.exe".to_string(),
+        });
 
         let shared_model = QrPopupModel::new(
             vec![LanInterface {
@@ -2529,15 +2665,16 @@ mod tests {
             },
         );
         let cases = [
-            ("status.png", PopupView::Status, false, false, &model),
-            ("status_expanded.png", PopupView::Status, true, false, &model),
-            ("qr.png", PopupView::Qr, false, false, &model),
-            ("qr_shared.png", PopupView::Qr, false, false, &shared_model),
-            ("help.png", PopupView::Help, false, false, &shared_model),
-            ("settings.png", PopupView::Settings, false, true, &model),
+            ("status.png", PopupView::Status, false, false, &model, &idle_upd),
+            ("status_expanded.png", PopupView::Status, true, false, &model, &idle_upd),
+            ("qr.png", PopupView::Qr, false, false, &model, &idle_upd),
+            ("qr_shared.png", PopupView::Qr, false, false, &shared_model, &idle_upd),
+            ("help.png", PopupView::Help, false, false, &shared_model, &idle_upd),
+            ("settings.png", PopupView::Settings, false, true, &model, &idle_upd),
+            ("settings_update.png", PopupView::Settings, false, true, &model, &avail_upd),
         ];
 
-        for (file, view, expanded, autostart_on, scene_model) in cases {
+        for (file, view, expanded, autostart_on, scene_model, upd_state) in cases {
             let w = BASE_CLIENT_W;
             let h = logical_client_height(view, expanded);
             unsafe {
@@ -2559,7 +2696,8 @@ mod tests {
                     firewall_feedback: None,
                     pairing_banner: None,
                     autostart_on,
-                    update_state: &idle_upd,
+                    flash_slot: FlashSlot::F,
+                    update_state: upd_state,
                     hovered: None,
                     pressed: None,
                     logo_icon: std::ptr::null_mut(),

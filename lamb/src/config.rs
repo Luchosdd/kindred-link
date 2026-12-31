@@ -6,6 +6,26 @@ use thiserror::Error;
 
 pub const DEFAULT_PORT: u16 = 35190;
 pub const DEFAULT_LOCALE: &str = "es_MX";
+pub const FLASH_SPELL_ID: i64 = 4;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlashSlot {
+    #[default]
+    Auto,
+    D,
+    F,
+}
+
+impl FlashSlot {
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::D => "D",
+            Self::F => "F",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -14,6 +34,7 @@ pub struct AppConfig {
     pub locale: String,
     pub league_install_path: Option<PathBuf>,
     pub preferred_lan_ip: Option<String>,
+    pub flash_slot: FlashSlot,
 }
 
 impl Default for AppConfig {
@@ -23,6 +44,7 @@ impl Default for AppConfig {
             locale: DEFAULT_LOCALE.to_string(),
             league_install_path: None,
             preferred_lan_ip: None,
+            flash_slot: FlashSlot::Auto,
         }
     }
 }
@@ -126,6 +148,7 @@ mod tests {
             locale: "es_AR".to_string(),
             league_install_path: Some(PathBuf::from(r"D:\Riot\LoL")),
             preferred_lan_ip: Some("192.168.1.50".to_string()),
+            flash_slot: FlashSlot::F,
         };
 
         save_config(&dir, &cfg).unwrap();
@@ -142,6 +165,7 @@ mod tests {
         assert_eq!(cfg.locale, "es_MX");
         assert!(cfg.league_install_path.is_none());
         assert!(cfg.preferred_lan_ip.is_none());
+        assert_eq!(cfg.flash_slot, FlashSlot::Auto);
     }
 
     #[test]
@@ -155,6 +179,7 @@ mod tests {
             Some(PathBuf::from("D:/Games/LoL"))
         );
         assert!(cfg.preferred_lan_ip.is_none());
+        assert_eq!(cfg.flash_slot, FlashSlot::Auto);
     }
 
     #[test]

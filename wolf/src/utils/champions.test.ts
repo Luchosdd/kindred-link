@@ -9,6 +9,7 @@ import {
   getQueueDisplay,
   groupArenaRivalTeams,
   normalizeSearch,
+  orderRecommendedSpells,
   sanitizeAllowedChampionIds,
 } from './champions';
 
@@ -196,5 +197,18 @@ describe('champions utils', () => {
     expect(g2.map((g) => g.teamLabel)).toEqual(['Equipo 2', 'Equipo 3']);
     expect(g2[0].members.length).toBe(2);
     expect(g2[1].members.length).toBe(2);
+  });
+
+  it('orders recommended summoner spells according to Flash slot preference', () => {
+    // Flash = 4, Ignite = 14, Ghost = 6, Smite = 11, Teleport = 12
+    expect(orderRecommendedSpells([4, 14], 'auto', { spell1Id: 4, spell2Id: 12 })).toEqual([4, 14]);
+    expect(orderRecommendedSpells([4, 14], 'auto', { spell1Id: 12, spell2Id: 4 })).toEqual([14, 4]);
+    expect(orderRecommendedSpells([14, 4], 'auto', { spell1Id: 4, spell2Id: 12 })).toEqual([4, 14]);
+    expect(orderRecommendedSpells([4, 14], 'auto', { spell1Id: 6, spell2Id: 11 })).toEqual([4, 14]);
+    expect(orderRecommendedSpells([4, 14], 'auto', null)).toEqual([4, 14]);
+    expect(orderRecommendedSpells([14, 4], 'd', { spell1Id: 12, spell2Id: 4 })).toEqual([4, 14]);
+    expect(orderRecommendedSpells([4, 14], 'f', { spell1Id: 4, spell2Id: 12 })).toEqual([14, 4]);
+    expect(orderRecommendedSpells([6, 11], 'f', { spell1Id: 12, spell2Id: 4 })).toEqual([6, 11]);
+    expect(orderRecommendedSpells([4], 'f', { spell1Id: 12, spell2Id: 4 })).toEqual([4]);
   });
 });

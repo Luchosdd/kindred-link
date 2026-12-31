@@ -303,10 +303,11 @@ fn run_tray_mode(data_dir: PathBuf, cfg: config::AppConfig) -> Result<(), String
     let engine = LambEngine::new(
         cfg.league_install_path.clone(),
         cfg.locale.clone(),
+        cfg.flash_slot,
         Arc::clone(&ddragon),
     );
     let shutdown = Arc::new(Notify::new());
-    let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
+    let shared_cfg = Arc::new(RwLock::new(cfg));
 
     let supervisor_engine = Arc::clone(&engine);
     let supervisor_shutdown = Arc::clone(&shutdown);
@@ -314,7 +315,8 @@ fn run_tray_mode(data_dir: PathBuf, cfg: config::AppConfig) -> Result<(), String
     let server_ddragon = Arc::clone(&ddragon);
     let server_auth = Arc::clone(&auth);
     let server_shutdown = Arc::clone(&shutdown);
-    let server_cfg = cfg;
+    let server_cfg = Arc::clone(&shared_cfg);
+    let server_data_dir = data_dir.clone();
 
     let rt_handle = rt.handle().clone();
     spawn_auth_activity_bridge(
@@ -335,6 +337,7 @@ fn run_tray_mode(data_dir: PathBuf, cfg: config::AppConfig) -> Result<(), String
             ddragon: server_ddragon,
             auth: server_auth,
             config: server_cfg,
+            data_dir: server_data_dir,
         });
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -438,6 +441,7 @@ async fn run_serve(data_dir: PathBuf, cfg: config::AppConfig) -> Result<(), Stri
     let engine = LambEngine::new(
         cfg.league_install_path.clone(),
         cfg.locale.clone(),
+        cfg.flash_slot,
         Arc::clone(&ddragon),
     );
 
@@ -492,11 +496,13 @@ async fn run_serve(data_dir: PathBuf, cfg: config::AppConfig) -> Result<(), Stri
 
     println!("Presioná Ctrl+C para detener.");
 
+    let shared_cfg = Arc::new(RwLock::new(cfg));
     let app = build_router(TransportContext {
         engine,
         ddragon,
         auth,
-        config: cfg,
+        config: shared_cfg,
+        data_dir,
     });
 
     let server_shutdown = Arc::clone(&shutdown);

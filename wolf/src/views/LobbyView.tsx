@@ -82,6 +82,14 @@ export function LobbyView() {
       lobby.queueId === 1700 ||
       lobby.queueId === 1750,
   );
+  const queueMaxParty =
+    state.availableQueues.find((q) => q.id === lobby.queueId)?.maxPartySize ??
+    (isArena ? 2 : 5);
+  const memberBadgeText =
+    lobby.memberCount > queueMaxParty
+      ? `${lobby.memberCount}`
+      : `${lobby.memberCount}/${queueMaxParty}`;
+  const lobbyMembers = lobby.members ?? [];
 
   return (
     <>
@@ -119,10 +127,26 @@ export function LobbyView() {
             <h1 class="hero-title">{queueDisplay.title}</h1>
             <p class="hero-subtitle">{queueDisplay.subtitle}</p>
           </div>
-          <span class="member-pill">
-            {lobby.readyMemberCount}/{lobby.memberCount}
-          </span>
+          <span class="member-pill">{memberBadgeText}</span>
         </div>
+
+        {lobbyMembers.length > 0 && (
+          <div class="lobby-members-row" aria-label="Integrantes del grupo">
+            {lobbyMembers.map((member, idx) => (
+              <span
+                key={`${member.name}-${idx}`}
+                class={`lobby-member-chip ${member.isLocalPlayer ? 'self' : ''}`}
+              >
+                {member.isLeader && lobby.memberCount > 1 && (
+                  <span class="lobby-leader-mark" aria-label="Líder">
+                    ★
+                  </span>
+                )}
+                {member.name}
+              </span>
+            ))}
+          </div>
+        )}
 
         {lobby.isSearching && (
           <div class="search-status">
@@ -140,7 +164,7 @@ export function LobbyView() {
           <button
             class="btn btn-cancel-pill cta-btn"
             type="button"
-            disabled={busy || !lobby.isLeader}
+            disabled={busy}
             onClick={() => void dispatchCommand({ type: 'cancelQueue' })}
           >
             {pendingCommand.value === 'cancelQueue' ? 'Cancelando…' : 'Cancelar búsqueda'}
@@ -156,7 +180,7 @@ export function LobbyView() {
           </button>
         )}
 
-        {!lobby.isLeader && (
+        {!lobby.isLeader && !lobby.isSearching && (
           <p class="muted center-text">Solo el líder del grupo puede iniciar la búsqueda.</p>
         )}
 

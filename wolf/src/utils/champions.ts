@@ -2,6 +2,7 @@ import type {
   ChampionSummary,
   ChampSelectPlayer,
   ChampSelectState,
+  FlashSlot,
   QueueOption,
   SpellSummary,
 } from '../net/types';
@@ -167,6 +168,46 @@ export function computeDraftRolePair(
     return { firstPreference: second === 'UNSELECTED' ? first : second, secondPreference: next };
   }
   return { firstPreference: first, secondPreference: next };
+}
+
+export const FLASH_SPELL_ID = 4;
+
+/**
+ * Ordena un par de hechizos recomendados `[spell1Id, spell2Id]` (D, F) según la preferencia de Flash.
+ * - Si la recomendación no incluye Flash (`4`), la devuelve sin cambios.
+ * - En `auto`, respeta el slot donde ya está Flash en la selección actual si existe.
+ */
+export function orderRecommendedSpells(
+  spellIds: readonly number[],
+  flashSlot: FlashSlot,
+  currentSpells?: { spell1Id: number; spell2Id: number } | null,
+): number[] {
+  if (spellIds.length !== 2) {
+    return [...spellIds];
+  }
+  const [s1, s2] = spellIds;
+  if (s1 !== FLASH_SPELL_ID && s2 !== FLASH_SPELL_ID) {
+    return [s1, s2];
+  }
+
+  let desiredIndex: 0 | 1 | null = null;
+  if (flashSlot === 'd') {
+    desiredIndex = 0;
+  } else if (flashSlot === 'f') {
+    desiredIndex = 1;
+  } else if (currentSpells?.spell1Id === FLASH_SPELL_ID) {
+    desiredIndex = 0;
+  } else if (currentSpells?.spell2Id === FLASH_SPELL_ID) {
+    desiredIndex = 1;
+  }
+
+  if (desiredIndex === 0 && s2 === FLASH_SPELL_ID) {
+    return [s2, s1];
+  }
+  if (desiredIndex === 1 && s1 === FLASH_SPELL_ID) {
+    return [s2, s1];
+  }
+  return [s1, s2];
 }
 
 export function filterStandardSpells(spells: SpellSummary[], isAram: boolean): SpellSummary[] {

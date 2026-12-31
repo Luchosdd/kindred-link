@@ -1,3 +1,4 @@
+use crate::config::{FlashSlot, FLASH_SPELL_ID};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -161,6 +162,15 @@ pub fn is_arena_mode(game_mode: &str, queue_id: i64) -> bool {
     game_mode.eq_ignore_ascii_case("CHERRY") || queue_id == 1700 || queue_id == 1750
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LobbyMemberSummary {
+    pub name: String,
+    pub is_leader: bool,
+    pub is_local_player: bool,
+    pub ready: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LobbyState {
@@ -177,6 +187,8 @@ pub struct LobbyState {
     pub estimated_queue_secs: Option<f64>,
     pub member_count: usize,
     pub ready_member_count: usize,
+    #[serde(default)]
+    pub members: Vec<LobbyMemberSummary>,
     pub first_position: String,
     pub second_position: String,
     pub swiftplay_slots: Vec<SwiftplaySlot>,
@@ -327,6 +339,8 @@ pub struct KindredState {
     pub client_version: Option<String>,
     pub ddragon_version: Option<String>,
     pub locale: String,
+    #[serde(default)]
+    pub flash_slot: FlashSlot,
     pub phase: GameflowPhase,
     pub available_queues: Vec<QueueOption>,
     pub received_invitations: Vec<ReceivedInvitation>,
@@ -337,7 +351,7 @@ pub struct KindredState {
 }
 
 impl KindredState {
-    pub fn disconnected(locale: String) -> Self {
+    pub fn disconnected(locale: String, flash_slot: FlashSlot) -> Self {
         Self {
             seq: 0,
             server_time_ms: unix_now_ms(),
@@ -345,6 +359,7 @@ impl KindredState {
             client_version: None,
             ddragon_version: None,
             locale,
+            flash_slot,
             phase: GameflowPhase::Disconnected,
             available_queues: Vec::new(),
             received_invitations: Vec::new(),
@@ -356,8 +371,128 @@ impl KindredState {
     }
 }
 
+/// Ordena un par de hechizos recomendados `[spell1Id, spell2Id]` (D, F) según la preferencia de Flash.
+/// - Si la recomendación no incluye Flash (`4`), la devuelve sin cambios.
+/// - En `Auto`, respeta el slot donde ya está Flash en la selección actual si existe.
+pub fn order_recommended_spells(
+    spells: [i64; 2],
+    pref: FlashSlot,
+    current_spells: Option<(i64, i64)>,
+) -> [i64; 2] {
+    if spells[0] != FLASH_SPELL_ID && spells[1] != FLASH_SPELL_ID {
+        return spells;
+    }
+
+    let desired_index = match pref {
+        FlashSlot::D => Some(0),
+        FlashSlot::F => Some(1),
+        FlashSlot::Auto => match current_spells {
+            Some((s1, _)) if s1 == FLASH_SPELL_ID => Some(0),
+            Some((_, s2)) if s2 == FLASH_SPELL_ID => Some(1),
+            _ => None,
+        },
+    };
+
+    match desired_index {
+        Some(0) if spells[1] == FLASH_SPELL_ID => [spells[1], spells[0]],
+        Some(1) if spells[0] == FLASH_SPELL_ID => [spells[1], spells[0]],
+        _ => spells,
+    }
+}
+
+fn inline_member_display_name(m: &Value) -> Option<String> {
+    for key in ["gameName", "riotIdGameName", "displayName", "summonerName"] {
+        if let Some(val) = m.get(key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub struct InlineLobbyNames {
+    pub by_id: HashMap<i64, String>,
+    pub by_puuid: HashMap<String, String>,
+    pub unresolved: Vec<(i64, String)>,
+}
+
+/// Extrae nombres inline presentes en `/lol-lobby/v2/lobby` y devuelve los miembros
+/// `(summoner_id, puuid)` no locales que todavía requieren resolución de nombre.
+pub fn extract_inline_lobby_member_names(raw: &Value) -> InlineLobbyNames {
+    let mut by_id = HashMap::new();
+    let mut by_puuid = HashMap::new();
+    let mut unresolved = Vec::new();
+
+    let local_id = raw
+        .pointer("/localMember/summonerId")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let local_puuid = raw
+        .pointer("/localMember/puuid")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if let Some(local) = raw.get("localMember") {
+        if let Some(name) = inline_member_display_name(local) {
+            if local_id > 0 {
+                by_id.insert(local_id, name.clone());
+            }
+            if !local_puuid.is_empty() {
+                by_puuid.insert(local_puuid.clone(), name);
+            }
+        }
+    }
+
+    if let Some(arr) = raw.get("members").and_then(Value::as_array) {
+        for m in arr {
+            let sid = m.get("summonerId").and_then(Value::as_i64).unwrap_or(0);
+            let puuid = m
+                .get("puuid")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_local = (local_id > 0 && sid == local_id)
+                || (!local_puuid.is_empty() && !puuid.is_empty() && puuid == local_puuid);
+
+            if let Some(name) = inline_member_display_name(m) {
+                if sid > 0 {
+                    by_id.insert(sid, name.clone());
+                }
+                if !puuid.is_empty() {
+                    by_puuid.insert(puuid.clone(), name);
+                }
+            } else if !is_local && (sid > 0 || !puuid.is_empty()) {
+                unresolved.push((sid, puuid));
+            }
+        }
+    }
+
+    InlineLobbyNames {
+        by_id,
+        by_puuid,
+        unresolved,
+    }
+}
+
 /// Normaliza `/lol-lobby/v2/lobby` a `LobbyState` (sin IDs personales).
+#[cfg(test)]
 pub fn parse_lobby_state(raw: &Value, prev: Option<&LobbyState>) -> LobbyState {
+    let empty_ids = HashMap::new();
+    let empty_puuids = HashMap::new();
+    parse_lobby_state_with_names(raw, prev, &empty_ids, &empty_puuids)
+}
+
+/// Normaliza `/lol-lobby/v2/lobby` a `LobbyState` resolviendo nombres visibles del grupo
+/// (sin exponer `summonerId` ni `puuid` en el snapshot).
+pub fn parse_lobby_state_with_names(
+    raw: &Value,
+    prev: Option<&LobbyState>,
+    names_by_id: &HashMap<i64, String>,
+    names_by_puuid: &HashMap<String, String>,
+) -> LobbyState {
     let queue_id = raw
         .pointer("/gameConfig/queueId")
         .and_then(Value::as_i64)
@@ -403,15 +538,70 @@ pub fn parse_lobby_state(raw: &Value, prev: Option<&LobbyState>) -> LobbyState {
         })
         .unwrap_or_default();
 
-    let members = raw.get("members").and_then(Value::as_array);
-    let member_count = members.map(Vec::len).unwrap_or(0);
-    let ready_member_count = members
+    let local_id = raw
+        .pointer("/localMember/summonerId")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let local_puuid = raw
+        .pointer("/localMember/puuid")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let members_arr = raw.get("members").and_then(Value::as_array);
+    let member_count = members_arr.map(Vec::len).unwrap_or(0);
+    let ready_member_count = members_arr
         .map(|arr| {
             arr.iter()
                 .filter(|m| m.get("ready").and_then(Value::as_bool).unwrap_or(false))
                 .count()
         })
         .unwrap_or(0);
+
+    let members = members_arr
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(idx, m)| {
+                    let sid = m.get("summonerId").and_then(Value::as_i64).unwrap_or(0);
+                    let puuid = m
+                        .get("puuid")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let is_local_player = (local_id > 0 && sid == local_id)
+                        || (!local_puuid.is_empty() && !puuid.is_empty() && puuid == local_puuid);
+                    let member_is_leader = m
+                        .get("isLeader")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(is_local_player && is_leader);
+                    let ready = m.get("ready").and_then(Value::as_bool).unwrap_or(false);
+
+                    let name = if is_local_player {
+                        "Tú".to_string()
+                    } else {
+                        inline_member_display_name(m)
+                            .or_else(|| {
+                                (sid > 0).then(|| names_by_id.get(&sid).cloned()).flatten()
+                            })
+                            .or_else(|| {
+                                (!puuid.is_empty())
+                                    .then(|| names_by_puuid.get(&puuid).cloned())
+                                    .flatten()
+                            })
+                            .unwrap_or_else(|| format!("Jugador {}", idx + 1))
+                    };
+
+                    LobbyMemberSummary {
+                        name,
+                        is_leader: member_is_leader,
+                        is_local_player,
+                        ready,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let first_position = raw
         .pointer("/localMember/firstPositionPreference")
@@ -447,6 +637,7 @@ pub fn parse_lobby_state(raw: &Value, prev: Option<&LobbyState>) -> LobbyState {
         estimated_queue_secs,
         member_count,
         ready_member_count,
+        members,
         first_position,
         second_position,
         swiftplay_slots,
@@ -633,54 +824,119 @@ pub fn parse_skin_carousel(raw: &Value, selected_skin_id: i64) -> ChampSelectSki
     }
 }
 
+fn extract_sender_puuid(msg: &Value) -> Option<String> {
+    for key in ["fromPid", "fromId"] {
+        if let Some(raw) = msg.get(key).and_then(Value::as_str) {
+            let head = raw.split('@').next().unwrap_or_default().trim();
+            if !head.is_empty() && !head.chars().all(|c| c.is_ascii_digit()) {
+                return Some(head.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
 /// Normaliza mensajes de `/lol-chat/v1/conversations/{id}/messages` en modo solo lectura.
 /// Cuando `anonymize == true` (Champ Select), nunca expone nombres reales ni Riot IDs.
 pub fn parse_chat_messages(
     raw: &Value,
     local_summoner_id: Option<i64>,
+    local_puuid: Option<&str>,
     anonymize: bool,
-    lobby_names: &HashMap<i64, String>,
+    lobby_names_by_id: &HashMap<i64, String>,
+    lobby_names_by_puuid: &HashMap<String, String>,
 ) -> Vec<ChatMessageItem> {
     let Some(arr) = raw.as_array() else {
         return Vec::new();
     };
 
-    let mut alias_map: HashMap<i64, String> = HashMap::new();
+    let local_puuid_norm = local_puuid
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut alias_map: HashMap<String, String> = HashMap::new();
     let mut next_alias = 1usize;
 
     let mut items = Vec::new();
     for m in arr {
-        let body = m
+        let raw_body = m
             .get("body")
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .trim()
-            .to_string();
-        if body.is_empty() {
+            .trim();
+        if raw_body.is_empty() {
             continue;
         }
         let msg_type = m
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("chat");
-        let is_system = msg_type.eq_ignore_ascii_case("system")
-            || msg_type.eq_ignore_ascii_case("groupchat");
+        let is_joined = raw_body.eq_ignore_ascii_case("joined_room");
+        let is_left = raw_body.eq_ignore_ascii_case("left_room");
+        let is_room_event = is_joined || is_left;
+        // En MUC/XMPP de la LCU los mensajes normales de jugadores llegan como `groupchat`.
+        let is_system = msg_type.eq_ignore_ascii_case("system") || is_room_event;
+
         let from_summoner_id = m
             .get("fromSummonerId")
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let is_self = !is_system
-            && local_summoner_id
-                .map(|me| me == from_summoner_id && from_summoner_id > 0)
-                .unwrap_or(false);
+        let from_puuid = extract_sender_puuid(m);
+
+        let is_self = local_summoner_id
+            .map(|me| me > 0 && me == from_summoner_id)
+            .unwrap_or(false)
+            || local_puuid_norm
+                .as_deref()
+                .is_some_and(|me| from_puuid.as_deref().is_some_and(|fp| fp == me));
+
+        let resolved_name = if anonymize {
+            None
+        } else {
+            (from_summoner_id > 0)
+                .then(|| lobby_names_by_id.get(&from_summoner_id).cloned())
+                .flatten()
+                .or_else(|| {
+                    from_puuid
+                        .as_deref()
+                        .and_then(|p| lobby_names_by_puuid.get(p).cloned())
+                })
+        };
+
+        let body = if is_joined {
+            if is_self {
+                "Te uniste a la sala".to_string()
+            } else if let Some(ref name) = resolved_name {
+                format!("{name} se unió a la sala")
+            } else {
+                "Un compañero se unió a la sala".to_string()
+            }
+        } else if is_left {
+            if is_self {
+                "Saliste de la sala".to_string()
+            } else if let Some(ref name) = resolved_name {
+                format!("{name} salió de la sala")
+            } else {
+                "Un compañero salió de la sala".to_string()
+            }
+        } else {
+            raw_body.to_string()
+        };
 
         let author = if is_system {
             "Sistema".to_string()
         } else if is_self {
             "Tú".to_string()
         } else if anonymize {
+            let alias_key = if from_summoner_id > 0 {
+                format!("id:{from_summoner_id}")
+            } else if let Some(ref p) = from_puuid {
+                format!("p:{p}")
+            } else {
+                "unknown".to_string()
+            };
             alias_map
-                .entry(from_summoner_id)
+                .entry(alias_key)
                 .or_insert_with(|| {
                     let label = format!("Compañero {next_alias}");
                     next_alias += 1;
@@ -688,10 +944,7 @@ pub fn parse_chat_messages(
                 })
                 .clone()
         } else {
-            lobby_names
-                .get(&from_summoner_id)
-                .cloned()
-                .unwrap_or_else(|| "Compañero".to_string())
+            resolved_name.unwrap_or_else(|| "Compañero".to_string())
         };
 
         let id = m
@@ -709,7 +962,7 @@ pub fn parse_chat_messages(
             id,
             author,
             body,
-            is_self,
+            is_self: !is_system && is_self,
             is_system,
             timestamp,
         });
@@ -813,6 +1066,21 @@ pub fn is_active_invitation_state(state: &str) -> bool {
 /// Construye mapas internos `(summoner_id -> display_name, puuid -> display_name)` desde
 /// `/lol-chat/v1/friends` para resolver el remitente de invitaciones sin exponer PUUIDs.
 pub fn parse_friend_name_maps(raw: &Value) -> (HashMap<i64, String>, HashMap<String, String>) {
+    build_friend_name_maps(raw, true)
+}
+
+/// Igual que `parse_friend_name_maps`, pero conservando nombres cortos (`gameName` sin `#tag`)
+/// y `puuid` normalizado en minúsculas para mostrar integrantes del Lobby y mensajes de chat.
+pub fn parse_friend_short_name_maps(
+    raw: &Value,
+) -> (HashMap<i64, String>, HashMap<String, String>) {
+    build_friend_name_maps(raw, false)
+}
+
+fn build_friend_name_maps(
+    raw: &Value,
+    include_tag: bool,
+) -> (HashMap<i64, String>, HashMap<String, String>) {
     let mut by_id = HashMap::new();
     let mut by_puuid = HashMap::new();
     let Some(arr) = raw.as_array() else {
@@ -835,10 +1103,10 @@ pub fn parse_friend_name_maps(raw: &Value) -> (HashMap<i64, String>, HashMap<Str
             .and_then(Value::as_str)
             .unwrap_or_default()
             .trim();
-        let display = if game_tag.is_empty() {
-            game_name.to_string()
-        } else {
+        let display = if include_tag && !game_tag.is_empty() {
             format!("{game_name}#{game_tag}")
+        } else {
+            game_name.to_string()
         };
 
         if let Some(id) = f.get("summonerId").and_then(Value::as_i64) {
@@ -849,7 +1117,12 @@ pub fn parse_friend_name_maps(raw: &Value) -> (HashMap<i64, String>, HashMap<Str
         if let Some(puuid) = f.get("puuid").and_then(Value::as_str) {
             let trimmed = puuid.trim();
             if !trimmed.is_empty() {
-                by_puuid.insert(trimmed.to_string(), display);
+                let key = if include_tag {
+                    trimmed.to_string()
+                } else {
+                    trimmed.to_ascii_lowercase()
+                };
+                by_puuid.insert(key, display);
             }
         }
     }
@@ -2009,11 +2282,98 @@ mod tests {
             { "id": "2", "type": "chat", "fromSummonerId": 42, "body": "voy jg" },
             { "id": "3", "type": "chat", "fromSummonerId": 77, "body": "swap?" }
         ]);
-        let anon = parse_chat_messages(&chat_raw, Some(42), true, &HashMap::new());
+        let anon = parse_chat_messages(
+            &chat_raw,
+            Some(42),
+            None,
+            true,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert_eq!(anon.len(), 3);
         assert_eq!(anon[0].author, "Sistema");
         assert_eq!(anon[1].author, "Tú");
         assert_eq!(anon[2].author, "Compañero 1");
+    }
+
+    #[test]
+    fn resolves_lobby_member_names_and_translates_room_events_safely() {
+        let lobby_raw = json!({
+            "canStartActivity": true,
+            "gameConfig": { "queueId": 400, "gameMode": "CLASSIC" },
+            "localMember": {
+                "isLeader": false,
+                "summonerId": 10,
+                "puuid": "PUUID-ME"
+            },
+            "members": [
+                { "summonerId": 10, "puuid": "PUUID-ME", "isLeader": false, "ready": false },
+                { "summonerId": 20, "puuid": "puuid-inline", "gameName": "AnaInline", "isLeader": true, "ready": false },
+                { "summonerId": 30, "puuid": "puuid-by-id", "isLeader": false, "ready": false },
+                { "summonerId": 40, "puuid": "PUUID-BY-PID", "isLeader": false, "ready": false }
+            ]
+        });
+
+        let mut by_id = HashMap::new();
+        by_id.insert(30, "Juan".to_string());
+        let mut by_puuid = HashMap::new();
+        by_puuid.insert("puuid-by-pid".to_string(), "Pedro".to_string());
+
+        let lobby = parse_lobby_state_with_names(&lobby_raw, None, &by_id, &by_puuid);
+        assert_eq!(lobby.members.len(), 4);
+        assert_eq!(lobby.members[0].name, "Tú");
+        assert!(lobby.members[0].is_local_player);
+        assert_eq!(lobby.members[1].name, "AnaInline");
+        assert!(lobby.members[1].is_leader);
+        assert_eq!(lobby.members[2].name, "Juan");
+        assert_eq!(lobby.members[3].name, "Pedro");
+        let lobby_json = serde_json::to_string(&lobby).unwrap();
+        assert!(!lobby_json.contains("puuid-inline"));
+        assert!(!lobby_json.contains("PUUID-ME"));
+
+        let chat_raw = json!([
+            { "id": "1", "type": "system", "fromSummonerId": 0, "fromPid": "PUUID-BY-PID@la2.pvp.net", "body": "joined_room" },
+            { "id": "2", "type": "system", "fromSummonerId": 30, "body": "left_room" },
+            { "id": "3", "type": "groupchat", "fromSummonerId": 30, "body": "sale flex?" },
+            { "id": "4", "type": "groupchat", "fromSummonerId": 0, "fromPid": "PUUID-ME@la2.pvp.net", "body": "dale!" },
+            { "id": "5", "type": "system", "fromSummonerId": 0, "fromPid": "PUUID-ME@la2.pvp.net", "body": "joined_room" }
+        ]);
+
+        let lobby_msgs = parse_chat_messages(
+            &chat_raw,
+            Some(10),
+            Some("puuid-me"),
+            false,
+            &by_id,
+            &by_puuid,
+        );
+        assert_eq!(lobby_msgs[0].body, "Pedro se unió a la sala");
+        assert!(lobby_msgs[0].is_system);
+        assert_eq!(lobby_msgs[1].body, "Juan salió de la sala");
+        assert_eq!(lobby_msgs[2].author, "Juan");
+        assert!(!lobby_msgs[2].is_system);
+        assert_eq!(lobby_msgs[3].author, "Tú");
+        assert!(lobby_msgs[3].is_self);
+        assert!(!lobby_msgs[3].is_system);
+        assert_eq!(lobby_msgs[4].body, "Te uniste a la sala");
+
+        // En Champ Select (anonymize = true) nunca filtra nombres ni PUUIDs.
+        let cs_msgs = parse_chat_messages(
+            &chat_raw,
+            Some(10),
+            Some("puuid-me"),
+            true,
+            &by_id,
+            &by_puuid,
+        );
+        assert_eq!(cs_msgs[0].body, "Un compañero se unió a la sala");
+        assert_eq!(cs_msgs[1].body, "Un compañero salió de la sala");
+        assert_eq!(cs_msgs[2].author, "Compañero 1");
+        assert!(!cs_msgs[2].is_system);
+        let cs_json = serde_json::to_string(&cs_msgs).unwrap();
+        assert!(!cs_json.contains("Juan"));
+        assert!(!cs_json.contains("Pedro"));
+        assert!(!cs_json.contains("PUUID"));
     }
 
     #[test]
@@ -2062,5 +2422,42 @@ mod tests {
         let serialized = serde_json::to_string(&cs).unwrap();
         assert!(!serialized.contains("hidden-1"));
         assert!(!serialized.contains("999"));
+    }
+
+    #[test]
+    fn order_recommended_spells_respects_flash_slot_preference() {
+        // Flash = 4, Ignite = 14, Ghost = 6, Smite = 11
+        assert_eq!(
+            order_recommended_spells([4, 14], FlashSlot::Auto, Some((4, 12))),
+            [4, 14]
+        );
+        assert_eq!(
+            order_recommended_spells([4, 14], FlashSlot::Auto, Some((12, 4))),
+            [14, 4]
+        );
+        assert_eq!(
+            order_recommended_spells([14, 4], FlashSlot::Auto, Some((4, 12))),
+            [4, 14]
+        );
+        assert_eq!(
+            order_recommended_spells([4, 14], FlashSlot::Auto, Some((6, 11))),
+            [4, 14]
+        );
+        assert_eq!(
+            order_recommended_spells([4, 14], FlashSlot::Auto, None),
+            [4, 14]
+        );
+        assert_eq!(
+            order_recommended_spells([14, 4], FlashSlot::D, Some((12, 4))),
+            [4, 14]
+        );
+        assert_eq!(
+            order_recommended_spells([4, 14], FlashSlot::F, Some((4, 12))),
+            [14, 4]
+        );
+        assert_eq!(
+            order_recommended_spells([6, 11], FlashSlot::F, Some((12, 4))),
+            [6, 11]
+        );
     }
 }

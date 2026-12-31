@@ -1,3 +1,5 @@
+use crate::config::{save_config, FlashSlot, DEFAULT_LOCALE};
+use crate::core::activity::ActivityOutcome;
 use crate::core::commands::ClientCommand;
 use crate::core::engine::CommandError;
 use crate::core::state::{unix_now_ms, GameflowPhase};
@@ -52,6 +54,12 @@ struct ChatQuery {
     scope: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreferencesRequest {
+    flash_slot: Option<FlashSlot>,
+}
+
 /// Construye el router HTTP/WS LAN desacoplado de la consola y del bind TCP.
 /// Sirve el cliente móvil PWA (`wolf/dist`) embebido directamente dentro del ejecutable `lamb.exe`.
 pub fn build_router(ctx: TransportContext) -> Router {
@@ -62,6 +70,7 @@ pub fn build_router(ctx: TransportContext) -> Router {
         .route("/api/v1/devices/{id}", delete(revoke_device_handler))
         .route("/api/v1/lcu/rescan", post(lcu_rescan_handler))
         .route("/api/v1/state", get(state_handler))
+        .route("/api/v1/preferences", post(preferences_handler))
         .route("/api/v1/command", post(command_handler))
         .route("/api/v1/friends", get(friends_handler))
         .route("/api/v1/runes/recommended", get(recommended_runes_handler))
@@ -247,6 +256,53 @@ async fn state_handler(State(ctx): State<TransportContext>, headers: HeaderMap) 
     ctx.engine.ensure_hydrated_if_incomplete().await;
     ctx.engine.refresh_received_invitations_throttled(2_000).await;
     Json(ctx.engine.snapshot()).into_response()
+}
+
+async fn preferences_handler(
+    State(ctx): State<TransportContext>,
+    headers: HeaderMap,
+    Json(req): Json<PreferencesRequest>,
+) -> Response {
+    if extract_and_verify_bearer(&ctx, &headers).is_none() {
+        return unauthorized_response();
+    }
+
+    let Some(slot) = req.flash_slot else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Preferencia inválida." })),
+        )
+            .into_response();
+    };
+
+    let cfg_snapshot = match ctx.config.write() {
+        Ok(mut cfg) => {
+            cfg.flash_slot = slot;
+            cfg.clone()
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "No se pudo actualizar la configuración en Lamb." })),
+            )
+                .into_response();
+        }
+    };
+
+    if save_config(&ctx.data_dir, &cfg_snapshot).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "No se pudo guardar la preferencia en Lamb." })),
+        )
+            .into_response();
+    }
+
+    let updated = ctx.engine.set_flash_slot(slot);
+    ctx.engine.record_activity(
+        format!("Wolf: Flash en {}", slot.label_es()),
+        ActivityOutcome::Info,
+    );
+    (StatusCode::OK, Json(updated)).into_response()
 }
 
 async fn friends_handler(State(ctx): State<TransportContext>, headers: HeaderMap) -> Response {
@@ -493,9 +549,14 @@ async fn ddragon_catalog_handler(
     }
 
     let client_version = ctx.engine.snapshot().client_version;
+    let locale = ctx
+        .config
+        .read()
+        .map(|c| c.locale.clone())
+        .unwrap_or_else(|_| DEFAULT_LOCALE.to_string());
     match ctx
         .ddragon
-        .get_catalog(&ctx.config.locale, client_version.as_deref())
+        .get_catalog(&locale, client_version.as_deref())
         .await
     {
         Ok(catalog) => (StatusCode::OK, Json(catalog)).into_response(),
@@ -574,14 +635,20 @@ mod tests {
         let cfg = AppConfig::default();
         let ddragon = Arc::new(DDragonCache::new(&dir).unwrap());
         let auth = Arc::new(AuthManager::load(&dir));
-        let engine = LambEngine::new(None, cfg.locale.clone(), Arc::clone(&ddragon));
+        let engine = LambEngine::new(
+            None,
+            cfg.locale.clone(),
+            cfg.flash_slot,
+            Arc::clone(&ddragon),
+        );
         let challenge = auth.create_pairing_challenge();
 
         let app = build_router(TransportContext {
             engine,
             ddragon,
             auth: Arc::clone(&auth),
-            config: cfg,
+            config: Arc::new(std::sync::RwLock::new(cfg)),
+            data_dir: dir.clone(),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -707,7 +774,35 @@ mod tests {
         assert_eq!(state_resp.status(), StatusCode::OK);
         let state_json: Value = state_resp.json().await.unwrap();
         assert_eq!(state_json["locale"], "es_MX");
+        assert_eq!(state_json["flashSlot"], "auto");
         assert_eq!(state_json["phase"], "Disconnected");
+
+        // Actualizar preferencia de Flash desde Wolf y verificar persistencia en config.json.
+        let pref_resp: Value = http
+            .post(format!("{base}/api/v1/preferences"))
+            .bearer_auth(token)
+            .json(&json!({ "flashSlot": "f" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pref_resp["flashSlot"], "f");
+
+        let state_after: Value = http
+            .get(format!("{base}/api/v1/state"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(state_after["flashSlot"], "f");
+
+        let reloaded_cfg = crate::config::load_or_default(&dir).unwrap();
+        assert_eq!(reloaded_cfg.flash_slot, FlashSlot::F);
 
         // Verificar que Wolf PWA está embebida dentro de Lamb y /api/* desconocido da 404 JSON
         let index_resp = http.get(format!("{base}/")).send().await.unwrap();

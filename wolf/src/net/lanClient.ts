@@ -10,6 +10,7 @@ import type {
   ClientCommand,
   DDragonCatalog,
   DevicesListResponse,
+  FlashSlot,
   FriendSummary,
   KindredState,
   LcuRescanResponse,
@@ -213,6 +214,43 @@ export class LanTransportClient implements TransportClient {
     if (!res.ok) {
       const msg = (body as { error?: string } | null)?.error;
       throw new Error(friendlyCommandError(msg, res.status));
+    }
+
+    const updated = body as KindredState;
+    this.cb.onState(updated);
+    return updated;
+  }
+
+  async updatePreferences(prefs: { flashSlot: FlashSlot }): Promise<KindredState> {
+    if (!this.token) {
+      throw new Error(FRIENDLY_MESSAGES.deviceRevoked);
+    }
+
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl}/api/v1/preferences`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.token}`,
+        },
+        body: JSON.stringify(prefs),
+      });
+    } catch (err) {
+      throw new Error(
+        isNetworkError(err) ? FRIENDLY_MESSAGES.noLambConnection : 'No se pudo guardar la preferencia.',
+      );
+    }
+
+    if (res.status === 401) {
+      this.cb.onUnauthorized();
+      throw new Error(FRIENDLY_MESSAGES.deviceRevoked);
+    }
+
+    const body = await res.json().catch(() => null);
+    if (!res.ok) {
+      const msg = (body as { error?: string } | null)?.error;
+      throw new Error(msg || 'No se pudo guardar la preferencia en Lamb.');
     }
 
     const updated = body as KindredState;

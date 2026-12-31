@@ -6,7 +6,8 @@ use crate::config::AppConfig;
 use crate::core::engine::LambEngine;
 use crate::ddragon::cache::DDragonCache;
 use crate::transport::auth::AuthManager;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 /// Contexto compartido desacoplado de la implementación concreta de red.
 /// En Fase 2 permitirá montar un `RelayTransport` (datos móviles) y un `PushNotifier`
@@ -16,5 +17,6 @@ pub struct TransportContext {
     pub engine: Arc<LambEngine>,
     pub ddragon: Arc<DDragonCache>,
     pub auth: Arc<AuthManager>,
-    pub config: AppConfig,
+    pub config: Arc<RwLock<AppConfig>>,
+    pub data_dir: PathBuf,
 }

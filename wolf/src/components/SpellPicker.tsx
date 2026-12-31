@@ -62,6 +62,20 @@ export function SpellPicker({
 
         <button
           type="button"
+          class="spell-swap-btn"
+          aria-label="Intercambiar hechizos D y F"
+          title="Intercambiar D y F"
+          disabled={disabled || (spell1Id <= 0 && spell2Id <= 0) || spell1Id === spell2Id}
+          onClick={() => {
+            setEditingSlot(null);
+            onChange(spell2Id, spell1Id);
+          }}
+        >
+          ⇄
+        </button>
+
+        <button
+          type="button"
           class={`spell-slot-btn ${editingSlot === 2 ? 'active' : ''}`}
           disabled={disabled}
           onClick={() => setEditingSlot((prev) => (prev === 2 ? null : 2))}

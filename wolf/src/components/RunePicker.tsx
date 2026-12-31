@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import type { RecommendedRunePage, RunePageSummary } from '../net/types';
+import type { FlashSlot, RecommendedRunePage, RunePageSummary } from '../net/types';
 import {
   assetUrl,
   catalog,
@@ -7,7 +7,9 @@ import {
   fetchRecommendedRunes,
   kindredState,
   pendingCommand,
+  updateFlashSlot,
 } from '../store/session';
+import { orderRecommendedSpells } from '../utils/champions';
 import { findPerkById } from '../utils/runes';
 import { RuneEditorModal } from './RuneEditorModal';
 
@@ -29,6 +31,12 @@ export function RunePicker({ championId = 0, position = '', isAram = false }: Ru
   const styles = catalog.value?.runeStyles ?? [];
   const spells = catalog.value?.spells ?? [];
   const inChampSelect = state?.phase === 'ChampSelect';
+  const flashSlot: FlashSlot = state?.flashSlot ?? 'auto';
+  const localPlayer = state?.champSelect?.myTeam.find((p) => p.isLocalPlayer) ?? null;
+  const currentSpells = localPlayer
+    ? { spell1Id: localPlayer.spell1Id, spell2Id: localPlayer.spell2Id }
+    : null;
+  const hasRecSpells = recommended.some((r) => r.summonerSpellIds.length === 2);
 
   useEffect(() => {
     if (!championId || championId <= 0 || !state?.lcuConnected) {
@@ -179,7 +187,7 @@ export function RunePicker({ championId = 0, position = '', isAram = false }: Ru
         <div class="rec-runes-block">
           <div class="rune-header-row">
             <span class="kv-label">Recomendadas por el cliente</span>
-            {inChampSelect && recommended.some((r) => r.summonerSpellIds.length === 2) && (
+            {inChampSelect && hasRecSpells && (
               <button
                 type="button"
                 class={`mini-pill-btn ${includeSpells ? 'on' : ''}`}
@@ -190,6 +198,25 @@ export function RunePicker({ championId = 0, position = '', isAram = false }: Ru
             )}
           </div>
 
+          {inChampSelect && includeSpells && hasRecSpells && (
+            <div class="flash-pref-row">
+              <span class="kv-label">Destello (Flash)</span>
+              <div class="segmented-control" role="group" aria-label="Tecla de Destello">
+                {(['auto', 'd', 'f'] as const).map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    class={`segmented-btn ${flashSlot === opt ? 'active' : ''}`}
+                    aria-pressed={flashSlot === opt}
+                    onClick={() => void updateFlashSlot(opt)}
+                  >
+                    {opt === 'auto' ? 'Auto' : opt.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {loadingRec && recommended.length === 0 ? (
             <p class="muted">Cargando sugerencias…</p>
           ) : (
@@ -198,7 +225,12 @@ export function RunePicker({ championId = 0, position = '', isAram = false }: Ru
                 const keystone = findPerkById(styles, rec.selectedPerkIds[0]);
                 const pStyle = styles.find((s) => s.id === rec.primaryStyleId);
                 const sStyle = styles.find((s) => s.id === rec.subStyleId);
-                const recSpells = rec.summonerSpellIds
+                const orderedSpellIds = orderRecommendedSpells(
+                  rec.summonerSpellIds,
+                  flashSlot,
+                  currentSpells,
+                );
+                const recSpells = orderedSpellIds
                   .map((id) => spells.find((sp) => sp.key === id))
                   .filter((sp): sp is NonNullable<typeof sp> => Boolean(sp));
 
@@ -216,8 +248,8 @@ export function RunePicker({ championId = 0, position = '', isAram = false }: Ru
                         subStyleId: rec.subStyleId,
                         selectedPerkIds: rec.selectedPerkIds,
                         summonerSpellIds:
-                          includeSpells && rec.summonerSpellIds.length === 2
-                            ? rec.summonerSpellIds
+                          includeSpells && orderedSpellIds.length === 2
+                            ? orderedSpellIds
                             : null,
                       })
                     }
