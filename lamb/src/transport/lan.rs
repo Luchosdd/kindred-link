@@ -1,9 +1,10 @@
-use crate::config::{save_config, FlashSlot, DEFAULT_LOCALE};
+use crate::config::{normalize_supported_locale, save_config, FlashSlot, DEFAULT_LOCALE};
 use crate::core::activity::ActivityOutcome;
 use crate::core::commands::ClientCommand;
 use crate::core::engine::CommandError;
 use crate::core::state::{unix_now_ms, GameflowPhase};
 use crate::transport::auth::infer_device_name_from_user_agent;
+use crate::transport::net_ip::list_lan_interfaces;
 use crate::transport::TransportContext;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -58,6 +59,7 @@ struct ChatQuery {
 #[serde(rename_all = "camelCase")]
 struct PreferencesRequest {
     flash_slot: Option<FlashSlot>,
+    locale: Option<String>,
 }
 
 /// Construye el router HTTP/WS LAN desacoplado de la consola y del bind TCP.
@@ -171,16 +173,28 @@ async fn pair_handler(
         .auth
         .exchange_pairing(&req.code, device_name, req.client_instance_id)
     {
-        Ok(outcome) => (
-            StatusCode::OK,
-            Json(PairResponse {
-                token: outcome.device.token,
-                device_id: outcome.device.id,
-                device_name: outcome.device.name,
-                already_paired: outcome.already_paired,
-            }),
-        )
-            .into_response(),
+        Ok(outcome) => {
+            if let Ok(mut cfg) = ctx.config.write() {
+                let ifaces = list_lan_interfaces(cfg.preferred_lan_ip.as_deref());
+                if let Some(first) = ifaces.first() {
+                    let ip_str = first.ip.to_string();
+                    if cfg.last_lan_ip.as_deref() != Some(ip_str.as_str()) {
+                        cfg.last_lan_ip = Some(ip_str);
+                        let _ = save_config(&ctx.data_dir, &cfg);
+                    }
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(PairResponse {
+                    token: outcome.device.token,
+                    device_id: outcome.device.id,
+                    device_name: outcome.device.name,
+                    already_paired: outcome.already_paired,
+                }),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": err.to_string() })),
@@ -267,17 +281,36 @@ async fn preferences_handler(
         return unauthorized_response();
     }
 
-    let Some(slot) = req.flash_slot else {
+    let normalized_locale = match req.locale.as_deref() {
+        Some(raw) => match normalize_supported_locale(raw) {
+            Some(loc) => Some(loc),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Idioma no soportado." })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+
+    if req.flash_slot.is_none() && normalized_locale.is_none() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "Preferencia inválida." })),
         )
             .into_response();
-    };
+    }
 
     let cfg_snapshot = match ctx.config.write() {
         Ok(mut cfg) => {
-            cfg.flash_slot = slot;
+            if let Some(slot) = req.flash_slot {
+                cfg.flash_slot = slot;
+            }
+            if let Some(loc) = normalized_locale {
+                cfg.locale = loc.to_string();
+            }
             cfg.clone()
         }
         Err(_) => {
@@ -297,11 +330,21 @@ async fn preferences_handler(
             .into_response();
     }
 
-    let updated = ctx.engine.set_flash_slot(slot);
-    ctx.engine.record_activity(
-        format!("Wolf: Flash en {}", slot.label_es()),
-        ActivityOutcome::Info,
-    );
+    let mut updated = ctx.engine.snapshot();
+    if let Some(slot) = req.flash_slot {
+        updated = ctx.engine.set_flash_slot(slot);
+        ctx.engine.record_activity(
+            format!("Wolf: Flash en {}", slot.label_es()),
+            ActivityOutcome::Info,
+        );
+    }
+    if let Some(loc) = normalized_locale {
+        updated = ctx.engine.set_locale(loc.to_string());
+        ctx.engine.record_activity(
+            format!("Wolf: idioma {}", crate::config::locale_region_label(loc)),
+            ActivityOutcome::Info,
+        );
+    }
     (StatusCode::OK, Json(updated)).into_response()
 }
 
@@ -777,11 +820,11 @@ mod tests {
         assert_eq!(state_json["flashSlot"], "auto");
         assert_eq!(state_json["phase"], "Disconnected");
 
-        // Actualizar preferencia de Flash desde Wolf y verificar persistencia en config.json.
+        // Actualizar preferencia de Flash e idioma desde Wolf y verificar persistencia en config.json.
         let pref_resp: Value = http
             .post(format!("{base}/api/v1/preferences"))
             .bearer_auth(token)
-            .json(&json!({ "flashSlot": "f" }))
+            .json(&json!({ "flashSlot": "f", "locale": "es_AR" }))
             .send()
             .await
             .unwrap()
@@ -789,6 +832,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pref_resp["flashSlot"], "f");
+        assert_eq!(pref_resp["locale"], "es_AR");
 
         let state_after: Value = http
             .get(format!("{base}/api/v1/state"))
@@ -800,9 +844,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state_after["flashSlot"], "f");
+        assert_eq!(state_after["locale"], "es_AR");
 
         let reloaded_cfg = crate::config::load_or_default(&dir).unwrap();
         assert_eq!(reloaded_cfg.flash_slot, FlashSlot::F);
+        assert_eq!(reloaded_cfg.locale, "es_AR");
 
         // Verificar que Wolf PWA está embebida dentro de Lamb y /api/* desconocido da 404 JSON
         let index_resp = http.get(format!("{base}/")).send().await.unwrap();

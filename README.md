@@ -2,28 +2,27 @@
 
 Control remoto móvil liviano para el flujo previo a una partida de **League of Legends** en red local (LAN). Compuesto por **Lamb** (host nativo en Windows 10/11) y **Wolf** (cliente móvil web/PWA embebido dentro del mismo `lamb.exe`).
 
-> **Estado:** Beta — **Fase 1 (red local LAN)**. El soporte para datos móviles / acceso remoto queda previsto para una fase posterior.
-
 ## Funcionalidades principales
 
-- **Lobby:** crear salas (colas de LoL), enviar y recibir invitaciones (con alerta sonora/háptica suave), botón **Jugar de nuevo** en post-partida, selector de roles en Draft/Ranked, configuración de slots en **Swiftplay** y avisos de penalización por *dodge* o baja prioridad.
+- **Lobby:** crear salas (colas de LoL), ver los nombres del grupo, cancelar la búsqueda incluso sin ser líder, enviar y recibir invitaciones (con alerta sonora/háptica suave), botón **Jugar de nuevo** en post-partida, selector de roles en Draft/Ranked, configuración de slots en **Swiftplay** y avisos de penalización por *dodge* o baja prioridad.
 - **Ready Check:** aceptación o rechazo manual con cuenta regresiva sincronizada y alertas sonoras/hápticas.
-- **Champ Select completo:** *hover*, *ban* y *pick* con confirmación real por turno, campeones favoritos (*mains*), intercambios de orden/rol/campeón, hechizos, runas recomendadas + editor, skins/chromas, chat de equipo en solo lectura, soporte **ARAM** (*reroll* y banca) y **Arena** (Valentía y favoritos del público).
+- **Champ Select completo:** *hover*, *ban* y *pick* con confirmación real por turno, aviso de turnos restantes (*«¡Siguiente turno sos vos!»* / *«Te toca en N turnos»*), campeones favoritos (*mains*), intercambios de orden/rol/campeón, intercambio rápido de hechizos (`⇄`), preferencia de **tecla de Flash (`Auto` / `D` / `F`)** sincronizada entre Lamb y Wolf, runas recomendadas + editor, skins/chromas con tarjeta **Aleatorio**, chat de equipo en solo lectura (con nombres reales en Lobby y anonimizado en Champ Select), soporte **ARAM** (*reroll* y banca) y **Arena** (Valentía y favoritos del público).
+- **Resumen de partida (`InProgress` / `EndOfGame`):** campeón propio, rol, hechizos D/F, cola/mapa y cronómetro en vivo (o duración final en post-partida junto a **Jugar de nuevo**), sin exponer datos de terceros.
 - **Reconexión silenciosa en segundo plano:** al volver desde otra app o desbloquear el celular, Wolf resincroniza estado vía HTTP + chequeo de WebSocket zombie, y mantiene la pantalla encendida (*Screen Wake Lock*) solo durante *Champ Select*.
-- **Bandeja del sistema (Lamb):** vinculación por QR o PIN de un solo uso, gestión individual de dispositivos, registro desplegable de **Últimos movimientos**, toggle **Iniciar con Windows** y comprobación manual de actualizaciones desde GitHub Releases.
+- **Bandeja del sistema (Lamb):** vinculación por QR o PIN de un solo uso, selector directo de interfaz LAN y aviso de cambio de IP, ayuda de red y botón **Permitir en Firewall** (1 clic), gestión individual de dispositivos, registro desplegable de **Últimos movimientos**, y ventana de **Ajustes** en 2 pestañas (**General** / **LoL y Datos**) con *Iniciar con Windows*, comprobación manual de actualizaciones desde GitHub Releases, idioma regional de Data Dragon (**México / Argentina / España**), acceso rápido a la carpeta de datos y limpieza de caché.
 
 ## Decisiones clave
 
 - **100 % *user-mode* (compatible con Riot Vanguard):** usa únicamente la LCU API local (`127.0.0.1`) y lectura pasiva del `lockfile` con permisos `asInvoker`, sin lectura de memoria, hooks ni inyección.
-- **Sin automatizaciones ni ventajas injustas:** no incluye *auto-accept*, *auto-pick* ni *auto-ban*, y mantiene el anonimato estricto en Ranked.
-- **Rust nativo sin WebView ni Electron:** un único binario `lamb.exe` (~3,1 MB) con **~5,6 MB de RAM** (Working Set privado) y **~0,0 % de CPU** en segundo plano (medido con LoL abierto y conectado).
-- **100 % LAN y cero telemetría:** sin analytics ni servidores externos; solo descarga y cachea localmente por parche los assets estáticos de Data Dragon.
+- **Sin automatizaciones ni ventajas injustas:** no incluye *auto-accept*, *auto-pick* ni *auto-ban*, y mantiene el anonimato estricto en *Champ Select*.
+- **Rust nativo sin WebView ni Electron:** un único binario `lamb.exe` (~3,2 MB) con **~5,6 MB de RAM** (Working Set privado) y **~0,0 % de CPU** en segundo plano (medido con LoL abierto y conectado).
+- **100 % LAN y cero telemetría:** diseñado exclusivamente para red local, sin analytics ni servidores externos; solo descarga y cachea localmente por parche los assets estáticos de Data Dragon.
 
 ## Requisitos y aclaraciones
 
 - **Sistema operativo:** por ahora **Lamb** es solo para **Windows 10/11**. **Wolf** funciona en Android y iPhone desde el navegador.
-- **Misma red local (LAN/Wi-Fi):** la PC y el celular deben estar en la misma red. La primera vez, permití el acceso de `lamb.exe` en el **Firewall de Windows** (red **Privada**).
-- **Idioma:** la interfaz está en español (`es_MX` por defecto para nombres y assets de Data Dragon; configurable mediante `locale` en `config.json`, ej. `en_US`, `es_ES`).
+- **Misma red local (LAN/Wi-Fi):** la PC y el celular deben estar en la misma red. La primera vez, permití el acceso de `lamb.exe` en el **Firewall de Windows** (podés usar el botón **Permitir en Firewall** desde Lamb).
+- **Idioma:** la interfaz está en español y podés elegir la región de **Data Dragon** (**México** `es_MX`, **Argentina** `es_AR` o **España** `es_ES`) desde **Lamb → Ajustes → LoL y Datos** (o `locale` en `config.json`, ej. `en_US`).
 - **Cliente live:** detecta `league_of_legends.live` automáticamente. Si usás PBE u otra ubicación, indicá `league_install_path` en `config.json`.
 - **Windows SmartScreen:** al ser un `.exe` nuevo sin firma digital paga, Windows puede mostrar *"Windows protegió su PC"* la primera vez (se omite con *Más información → Ejecutar de todas formas*).
 

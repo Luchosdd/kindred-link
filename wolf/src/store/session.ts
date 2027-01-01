@@ -190,13 +190,29 @@ function applyIncomingState(next: KindredState): void {
     pendingCommand.value = null;
   }
 
-  // Cargar catálogo Data Dragon una vez por versión de parche.
+  // Cargar catálogo Data Dragon una vez por versión de parche o idioma regional.
   if (
     sessionAuth.value &&
-    (!catalog.value || (next.ddragonVersion && catalog.value.version !== next.ddragonVersion))
+    shouldReloadCatalog(catalog.value, next)
   ) {
     void ensureCatalogLoaded();
   }
+}
+
+export function shouldReloadCatalog(
+  current: DDragonCatalog | null,
+  next: KindredState,
+): boolean {
+  if (!current) {
+    return true;
+  }
+  if (next.ddragonVersion && current.version !== next.ddragonVersion) {
+    return true;
+  }
+  if (next.locale && current.locale !== next.locale) {
+    return true;
+  }
+  return false;
 }
 
 let catalogLoading = false;

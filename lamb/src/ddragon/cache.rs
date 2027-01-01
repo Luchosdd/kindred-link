@@ -120,6 +120,32 @@ impl DDragonCache {
         })
     }
 
+    /// Calcula el espacio ocupado en disco por la caché de Data Dragon (`cache/ddragon`).
+    pub fn cache_size_bytes(&self) -> u64 {
+        dir_size_bytes(&self.cache_root)
+    }
+
+    /// Elimina únicamente los archivos de `cache/ddragon` (no toca `config.json` ni `devices.json`)
+    /// y limpia el índice en memoria para que el próximo pedido vuelva a descargar el parche activo.
+    pub async fn clear_cache(&self) -> Result<u64, DDragonError> {
+        let freed = self.cache_size_bytes();
+        if self.cache_root.exists() {
+            fs::remove_dir_all(&self.cache_root).map_err(|source| DDragonError::Io {
+                path: self.cache_root.clone(),
+                source,
+            })?;
+        }
+        fs::create_dir_all(&self.cache_root).map_err(|source| DDragonError::Io {
+            path: self.cache_root.clone(),
+            source,
+        })?;
+        *self.resolved_version.write().await = None;
+        if let Ok(mut map) = self.champion_names.write() {
+            map.clear();
+        }
+        Ok(freed)
+    }
+
     /// Devuelve el nombre localizado del campeón desde memoria (sin red) si ya fue cargado.
     pub fn champion_name(&self, champion_id: i64) -> Option<String> {
         if champion_id <= 0 {
@@ -682,6 +708,35 @@ fn prune_old_patch_dirs(cache_root: &Path, active_version: &str) {
     }
 }
 
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&p));
+        } else if let Ok(meta) = entry.metadata() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// Formatea un tamaño en bytes de manera compacta para la interfaz en español.
+pub fn format_bytes_es(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.0} KB", bytes as f64 / KB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB).replace('.', ",")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,5 +824,45 @@ mod tests {
         assert!(versions_file.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clears_only_ddragon_cache_and_reports_size() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "kindred_link_ddragon_clear_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        fs::create_dir_all(&data_dir).unwrap();
+        let cfg_file = data_dir.join("config.json");
+        let dev_file = data_dir.join("devices.json");
+        fs::write(&cfg_file, b"{}").unwrap();
+        fs::write(&dev_file, b"[]").unwrap();
+
+        let cache = DDragonCache::new(&data_dir).unwrap();
+        let sample = data_dir
+            .join("cache")
+            .join("ddragon")
+            .join("16.24.1")
+            .join("champion.json");
+        fs::create_dir_all(sample.parent().unwrap()).unwrap();
+        fs::write(&sample, vec![b'x'; 2048]).unwrap();
+
+        assert!(cache.cache_size_bytes() >= 2048);
+        assert_eq!(format_bytes_es(0), "0 B");
+        assert_eq!(format_bytes_es(2048), "2 KB");
+        assert_eq!(format_bytes_es(2 * 1024 * 1024), "2,0 MB");
+
+        let freed = cache.clear_cache().await.unwrap();
+        assert!(freed >= 2048);
+        assert_eq!(cache.cache_size_bytes(), 0);
+        assert!(data_dir.join("cache").join("ddragon").is_dir());
+        assert!(cfg_file.exists());
+        assert!(dev_file.exists());
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

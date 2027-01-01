@@ -181,12 +181,25 @@ export interface ChampSelectPlayer {
 
 export interface ChampSelectAction {
   id: number;
+  turnIndex?: number;
   actorCellId: number;
   actionType: string;
   championId: number;
   completed: boolean;
   isInProgress: boolean;
   isAllyAction: boolean;
+}
+
+export interface ActiveMatchSummary {
+  queueId: number;
+  gameMode: string;
+  mapId: number;
+  championId: number;
+  assignedPosition: string;
+  spell1Id: number;
+  spell2Id: number;
+  startedAtMs: number;
+  endedAtMs: number | null;
 }
 
 export interface ChampSelectBans {
@@ -267,6 +280,7 @@ export interface KindredState {
   lobby: LobbyState | null;
   readyCheck: ReadyCheckState | null;
   champSelect: ChampSelectState | null;
+  activeMatch?: ActiveMatchSummary | null;
   runes: RunesState;
 }
 

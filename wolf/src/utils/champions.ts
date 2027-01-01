@@ -4,6 +4,7 @@ import type {
   ChampSelectState,
   FlashSlot,
   QueueOption,
+  SkinOption,
   SpellSummary,
 } from '../net/types';
 import { sortChampionsWithFavorites } from '../store/favorites';
@@ -296,6 +297,157 @@ export function groupArenaRivalTeams(
     });
   }
   return out;
+}
+
+export interface ChampSelectTurnStatus {
+  kind: 'planning' | 'myTurn' | 'nextUp' | 'waiting' | 'done' | 'finalization';
+  isBan: boolean;
+  headline: string;
+  badge: string | null;
+  detail: string | null;
+}
+
+/**
+ * Calcula un estado legible y anonimizado de turnos en Champ Select
+ * para mostrar quién actúa ahora y cuántos turnos faltan hasta tu turno.
+ */
+export function computeTurnStatus(cs: ChampSelectState): ChampSelectTurnStatus {
+  const activeLocal = cs.actions.find(
+    (a) => a.actorCellId === cs.localCellId && a.isInProgress && !a.completed,
+  );
+  if (activeLocal) {
+    const isBan = activeLocal.actionType === 'ban';
+    return {
+      kind: 'myTurn',
+      isBan,
+      headline: isBan ? '¡Tu turno de BANEAR!' : '¡Tu turno de ELEGIR!',
+      badge: null,
+      detail: null,
+    };
+  }
+
+  if (cs.phase === 'PLANNING') {
+    return {
+      kind: 'planning',
+      isBan: false,
+      headline: 'Preseleccioná tu campeón (hover)',
+      badge: null,
+      detail: null,
+    };
+  }
+
+  if (cs.phase === 'FINALIZATION') {
+    return {
+      kind: 'finalization',
+      isBan: false,
+      headline: cs.isArena ? 'Revisá tu skin y preparate' : 'Revisá hechizos, runas y skins',
+      badge: null,
+      detail: null,
+    };
+  }
+
+  const pendingActions = cs.actions.filter((a) => !a.completed);
+  const inProgress = pendingActions.filter((a) => a.isInProgress);
+  const actorDetail = buildActiveTurnDetail(cs, inProgress);
+
+  const roundOf = (a: ChampSelectState['actions'][number], idx: number) =>
+    a.turnIndex !== undefined ? a.turnIndex : idx;
+
+  const indexedPending = cs.actions
+    .map((a, idx) => ({ a, round: roundOf(a, idx) }))
+    .filter((entry) => !entry.a.completed);
+
+  const nextLocal = indexedPending
+    .filter((entry) => entry.a.actorCellId === cs.localCellId)
+    .sort((x, y) => x.round - y.round)[0];
+
+  if (!nextLocal) {
+    return {
+      kind: 'done',
+      isBan: false,
+      headline: 'Ya elegiste · esperando al resto',
+      badge: 'Listo',
+      detail: actorDetail,
+    };
+  }
+
+  const earlierRounds = new Set(
+    indexedPending.filter((entry) => entry.round < nextLocal.round).map((entry) => entry.round),
+  );
+  const turnsAway = earlierRounds.size;
+  const isBan = nextLocal.a.actionType === 'ban';
+
+  if (turnsAway <= 1) {
+    return {
+      kind: 'nextUp',
+      isBan,
+      headline: isBan ? 'Te toca banear en el próximo turno' : 'Te toca elegir en el próximo turno',
+      badge: '¡Siguiente turno sos vos!',
+      detail: actorDetail,
+    };
+  }
+
+  return {
+    kind: 'waiting',
+    isBan,
+    headline: 'Esperando tu turno…',
+    badge: `Te toca en ${turnsAway} turnos`,
+    detail: actorDetail,
+  };
+}
+
+function buildActiveTurnDetail(
+  cs: ChampSelectState,
+  inProgress: ChampSelectState['actions'],
+): string | null {
+  if (inProgress.length === 0) {
+    return null;
+  }
+  const hasAlly = inProgress.some((a) => a.isAllyAction);
+  const hasEnemy = inProgress.some((a) => !a.isAllyAction);
+  const isBan = inProgress.every((a) => a.actionType === 'ban');
+  const isPick = inProgress.every((a) => a.actionType === 'pick');
+  const verb = isBan ? 'baneando' : isPick ? 'eligiendo' : 'actuando';
+
+  if (hasAlly && hasEnemy) {
+    return `Ahora: Ambos equipos ${verb}`;
+  }
+  if (hasAlly) {
+    if (inProgress.length === 1) {
+      const ally = cs.myTeam.find((p) => p.cellId === inProgress[0].actorCellId);
+      const label = ally ? `Aliado ${ally.slotIndex}` : 'Aliado';
+      return `Ahora: ${label} ${verb}`;
+    }
+    return `Ahora: Tu equipo ${verb}`;
+  }
+  return `Ahora: Equipo enemigo ${verb}`;
+}
+
+/**
+ * Elige al azar un `skinId` o `chromaId` entre todos los aspectos y chromas en posesión,
+ * evitando repetir el actual cuando hay más de una opción disponible.
+ */
+export function pickRandomSkinId(
+  skins: readonly SkinOption[],
+  currentSkinId: number,
+  rng: () => number = Math.random,
+): number | null {
+  const pool: number[] = [];
+  for (const skin of skins) {
+    pool.push(skin.id);
+    for (const chroma of skin.chromas) {
+      pool.push(chroma.id);
+    }
+  }
+  if (pool.length === 0) {
+    return null;
+  }
+  const candidates = pool.length > 1 ? pool.filter((id) => id !== currentSkinId) : pool;
+  if (candidates.length === 0) {
+    return pool[0];
+  }
+  const idx = Math.floor(rng() * candidates.length) % candidates.length;
+  return candidates[idx];
 }
 
 export function formatMmSs(totalSecs: number): string {

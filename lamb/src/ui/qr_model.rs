@@ -73,6 +73,7 @@ impl QrPopupModel {
         )
     }
 
+    #[cfg(test)]
     pub fn cycle_interface(&mut self) -> Option<Ipv4Addr> {
         if self.interfaces.len() <= 1 {
             return None;
@@ -80,6 +81,56 @@ impl QrPopupModel {
         self.selected_index = (self.selected_index + 1) % self.interfaces.len();
         self.copied_until_ms = None;
         Some(self.current_ip())
+    }
+
+    pub fn select_interface(&mut self, idx: usize) -> Option<Ipv4Addr> {
+        if idx >= self.interfaces.len() {
+            return None;
+        }
+        self.selected_index = idx;
+        self.copied_until_ms = None;
+        Some(self.current_ip())
+    }
+
+    pub fn short_label_for(&self, idx: usize) -> String {
+        let Some(iface) = self.interfaces.get(idx) else {
+            return "Local".to_string();
+        };
+        let octets = iface.ip.octets();
+        let name = iface.name.trim();
+        let short_name: String = if name.chars().count() > 10 {
+            let mut s: String = name.chars().take(9).collect();
+            s.push('…');
+            s
+        } else {
+            name.to_string()
+        };
+        format!("{short_name} · .{}", octets[3])
+    }
+
+    /// Detecta si la IP LAN activa cambió respecto a la última registrada con dispositivos vinculados.
+    pub fn detect_ip_change(
+        &self,
+        last_lan_ip: Option<&str>,
+        has_paired_devices: bool,
+    ) -> Option<(String, String)> {
+        if !has_paired_devices {
+            return None;
+        }
+        let prev = last_lan_ip?.trim();
+        if prev.is_empty() {
+            return None;
+        }
+        let cur = self.current_ip();
+        if cur == Ipv4Addr::LOCALHOST {
+            return None;
+        }
+        let cur_str = cur.to_string();
+        if prev != cur_str {
+            Some((prev.to_string(), cur_str))
+        } else {
+            None
+        }
     }
 
     pub fn refresh_challenge(
@@ -195,6 +246,19 @@ mod tests {
 
         let wrapped = model.cycle_interface();
         assert_eq!(wrapped, Some(Ipv4Addr::new(192, 168, 1, 15)));
+
+        assert_eq!(model.select_interface(1), Some(Ipv4Addr::new(192, 168, 0, 22)));
+        assert_eq!(model.select_interface(99), None);
+        assert_eq!(model.short_label_for(0), "Ethernet · .15");
+        assert_eq!(model.short_label_for(1), "Wi-Fi · .22");
+
+        assert_eq!(
+            model.detect_ip_change(Some("192.168.1.15"), true),
+            Some(("192.168.1.15".to_string(), "192.168.0.22".to_string()))
+        );
+        assert_eq!(model.detect_ip_change(Some("192.168.0.22"), true), None);
+        assert_eq!(model.detect_ip_change(Some("192.168.1.15"), false), None);
+        assert_eq!(model.detect_ip_change(None, true), None);
     }
 
     #[test]

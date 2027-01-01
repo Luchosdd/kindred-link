@@ -8,6 +8,31 @@ pub const DEFAULT_PORT: u16 = 35190;
 pub const DEFAULT_LOCALE: &str = "es_MX";
 pub const FLASH_SPELL_ID: i64 = 4;
 
+pub const SUPPORTED_LOCALES: &[(&str, &str)] = &[
+    ("es_MX", "México"),
+    ("es_AR", "Argentina"),
+    ("es_ES", "España"),
+];
+
+pub fn normalize_supported_locale(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "es_mx" => Some("es_MX"),
+        "es_ar" | "es_arg" => Some("es_AR"),
+        "es_es" => Some("es_ES"),
+        "en_us" => Some("en_US"),
+        _ => None,
+    }
+}
+
+pub fn locale_region_label(code: &str) -> &'static str {
+    match normalize_supported_locale(code) {
+        Some("es_AR") => "Argentina",
+        Some("es_ES") => "España",
+        Some("en_US") => "English",
+        _ => "México",
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FlashSlot {
@@ -34,6 +59,7 @@ pub struct AppConfig {
     pub locale: String,
     pub league_install_path: Option<PathBuf>,
     pub preferred_lan_ip: Option<String>,
+    pub last_lan_ip: Option<String>,
     pub flash_slot: FlashSlot,
 }
 
@@ -44,6 +70,7 @@ impl Default for AppConfig {
             locale: DEFAULT_LOCALE.to_string(),
             league_install_path: None,
             preferred_lan_ip: None,
+            last_lan_ip: None,
             flash_slot: FlashSlot::Auto,
         }
     }
@@ -148,6 +175,7 @@ mod tests {
             locale: "es_AR".to_string(),
             league_install_path: Some(PathBuf::from(r"D:\Riot\LoL")),
             preferred_lan_ip: Some("192.168.1.50".to_string()),
+            last_lan_ip: Some("192.168.1.15".to_string()),
             flash_slot: FlashSlot::F,
         };
 
@@ -165,7 +193,21 @@ mod tests {
         assert_eq!(cfg.locale, "es_MX");
         assert!(cfg.league_install_path.is_none());
         assert!(cfg.preferred_lan_ip.is_none());
+        assert!(cfg.last_lan_ip.is_none());
         assert_eq!(cfg.flash_slot, FlashSlot::Auto);
+    }
+
+    #[test]
+    fn normalizes_supported_regional_locales() {
+        assert_eq!(normalize_supported_locale("es_MX"), Some("es_MX"));
+        assert_eq!(normalize_supported_locale("es_AR"), Some("es_AR"));
+        assert_eq!(normalize_supported_locale("es_ARG"), Some("es_AR"));
+        assert_eq!(normalize_supported_locale("es_es"), Some("es_ES"));
+        assert_eq!(normalize_supported_locale("en_US"), Some("en_US"));
+        assert_eq!(normalize_supported_locale("fr_FR"), None);
+        assert_eq!(locale_region_label("es_AR"), "Argentina");
+        assert_eq!(locale_region_label("es_ES"), "España");
+        assert_eq!(locale_region_label("es_MX"), "México");
     }
 
     #[test]

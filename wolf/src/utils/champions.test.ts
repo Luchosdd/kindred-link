@@ -3,6 +3,7 @@ import type { ChampionSummary, ChampSelectState, SpellSummary } from '../net/typ
 import {
   computeDraftRolePair,
   computePickedChampionIds,
+  computeTurnStatus,
   filterAndSortChampions,
   filterStandardSpells,
   formatMmSs,
@@ -10,6 +11,7 @@ import {
   groupArenaRivalTeams,
   normalizeSearch,
   orderRecommendedSpells,
+  pickRandomSkinId,
   sanitizeAllowedChampionIds,
 } from './champions';
 
@@ -210,5 +212,98 @@ describe('champions utils', () => {
     expect(orderRecommendedSpells([4, 14], 'f', { spell1Id: 4, spell2Id: 12 })).toEqual([14, 4]);
     expect(orderRecommendedSpells([6, 11], 'f', { spell1Id: 12, spell2Id: 4 })).toEqual([6, 11]);
     expect(orderRecommendedSpells([4], 'f', { spell1Id: 12, spell2Id: 4 })).toEqual([4]);
+  });
+
+  it('computes anonymized turn status and remaining rounds in Champ Select', () => {
+    const baseCs: ChampSelectState = {
+      localCellId: 0,
+      isCustomGame: false,
+      isAram: false,
+      benchEnabled: false,
+      rerollsRemaining: 0,
+      benchChampionIds: [],
+      phase: 'BAN_PICK',
+      endsAtMs: 0,
+      timeLeftMs: 0,
+      myTeam: [
+        { cellId: 0, slotIndex: 1, assignedPosition: 'MIDDLE', championId: 0, championPickIntent: 0, selectedSkinId: 0, spell1Id: 4, spell2Id: 14, isLocalPlayer: true },
+        { cellId: 1, slotIndex: 2, assignedPosition: 'TOP', championId: 0, championPickIntent: 0, selectedSkinId: 0, spell1Id: 4, spell2Id: 12, isLocalPlayer: false },
+      ],
+      theirTeam: [
+        { cellId: 5, slotIndex: 1, assignedPosition: '', championId: 0, championPickIntent: 0, selectedSkinId: 0, spell1Id: 0, spell2Id: 0, isLocalPlayer: false },
+        { cellId: 6, slotIndex: 2, assignedPosition: '', championId: 0, championPickIntent: 0, selectedSkinId: 0, spell1Id: 0, spell2Id: 0, isLocalPlayer: false },
+      ],
+      actions: [],
+      bans: { myTeamBans: [], theirTeamBans: [] },
+      swaps: [],
+      pickableChampionIds: [],
+      bannableChampionIds: [],
+    };
+
+    expect(computeTurnStatus({ ...baseCs, phase: 'PLANNING' }).kind).toBe('planning');
+    expect(computeTurnStatus({ ...baseCs, phase: 'FINALIZATION' }).kind).toBe('finalization');
+
+    const myTurn = computeTurnStatus({
+      ...baseCs,
+      actions: [{ id: 1, turnIndex: 0, actorCellId: 0, actionType: 'ban', championId: 0, completed: false, isInProgress: true, isAllyAction: true }],
+    });
+    expect(myTurn.kind).toBe('myTurn');
+    expect(myTurn.isBan).toBe(true);
+
+    const nextUp = computeTurnStatus({
+      ...baseCs,
+      actions: [
+        { id: 1, turnIndex: 1, actorCellId: 5, actionType: 'pick', championId: 0, completed: false, isInProgress: true, isAllyAction: false },
+        { id: 2, turnIndex: 1, actorCellId: 6, actionType: 'pick', championId: 0, completed: false, isInProgress: true, isAllyAction: false },
+        { id: 3, turnIndex: 2, actorCellId: 0, actionType: 'pick', championId: 0, completed: false, isInProgress: false, isAllyAction: true },
+      ],
+    });
+    expect(nextUp.kind).toBe('nextUp');
+    expect(nextUp.badge).toBe('¡Siguiente turno sos vos!');
+    expect(nextUp.detail).toBe('Ahora: Equipo enemigo eligiendo');
+
+    const waiting = computeTurnStatus({
+      ...baseCs,
+      actions: [
+        { id: 1, turnIndex: 1, actorCellId: 1, actionType: 'pick', championId: 0, completed: false, isInProgress: true, isAllyAction: true },
+        { id: 2, turnIndex: 2, actorCellId: 5, actionType: 'pick', championId: 0, completed: false, isInProgress: false, isAllyAction: false },
+        { id: 3, turnIndex: 3, actorCellId: 0, actionType: 'pick', championId: 0, completed: false, isInProgress: false, isAllyAction: true },
+      ],
+    });
+    expect(waiting.kind).toBe('waiting');
+    expect(waiting.badge).toBe('Te toca en 2 turnos');
+    expect(waiting.detail).toBe('Ahora: Aliado 2 eligiendo');
+
+    const done = computeTurnStatus({
+      ...baseCs,
+      actions: [
+        { id: 1, turnIndex: 1, actorCellId: 0, actionType: 'pick', championId: 103, completed: true, isInProgress: false, isAllyAction: true },
+        { id: 2, turnIndex: 2, actorCellId: 5, actionType: 'pick', championId: 0, completed: false, isInProgress: true, isAllyAction: false },
+      ],
+    });
+    expect(done.kind).toBe('done');
+    expect(done.detail).toBe('Ahora: Equipo enemigo eligiendo');
+  });
+
+  it('picks a random owned skin or chroma avoiding the currently selected one', () => {
+    const skins = [
+      { id: 203000, championId: 203, skinNum: 0, name: 'Kindred', isBase: true, chromas: [] },
+      {
+        id: 203001,
+        championId: 203,
+        skinNum: 1,
+        name: 'Fuego Sombrío',
+        isBase: false,
+        chromas: [
+          { id: 203002, name: 'Rubí', colors: ['#ff0000'] },
+          { id: 203003, name: 'Obsidiana', colors: ['#111111'] },
+        ],
+      },
+    ];
+    expect(pickRandomSkinId([], 0)).toBeNull();
+    expect(pickRandomSkinId([skins[0]], 203000)).toBe(203000);
+    expect(pickRandomSkinId(skins, 203000, () => 0)).toBe(203001);
+    expect(pickRandomSkinId(skins, 203000, () => 0.99)).toBe(203003);
+    expect(pickRandomSkinId(skins, 203001, () => 0)).toBe(203000);
   });
 });

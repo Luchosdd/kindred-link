@@ -7,6 +7,7 @@ import {
   fetchChampSelectSkins,
   pendingCommand,
 } from '../store/session';
+import { pickRandomSkinId } from '../utils/champions';
 
 interface SkinPickerProps {
   championId: number;
@@ -62,6 +63,15 @@ export function SkinPicker({ championId, selectedSkinId }: SkinPickerProps) {
     void dispatchCommand({ type: 'setSkin', skinId }, { expectedPhase: 'ChampSelect' });
   };
 
+  const totalOwnedOptions = skins.reduce((acc, s) => acc + 1 + s.chromas.length, 0);
+  const canRandomize = totalOwnedOptions > 1;
+  const selectRandomSkin = () => {
+    const picked = pickRandomSkinId(skins, selectedSkinId);
+    if (picked !== null) {
+      selectSkin(picked);
+    }
+  };
+
   return (
     <section class="section-block">
       <p class="section-title">Aspecto y chromas</p>
@@ -70,6 +80,20 @@ export function SkinPicker({ championId, selectedSkinId }: SkinPickerProps) {
       ) : (
         <div class="card skin-card-wrap">
           <div class="skin-strip">
+            {canRandomize && (
+              <button
+                type="button"
+                class="skin-card skin-card-random"
+                disabled={busy}
+                onClick={selectRandomSkin}
+                aria-label="Elegir aspecto o chroma aleatorio"
+              >
+                <div class="skin-thumb-wrap skin-random-thumb">
+                  <span class="skin-random-icon" aria-hidden="true">🎲</span>
+                </div>
+                <span class="skin-name">Aleatorio</span>
+              </button>
+            )}
             {skins.map((skin) => {
               const isSelected = activeSkin?.id === skin.id;
               const thumb = champ

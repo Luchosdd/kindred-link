@@ -1929,6 +1929,24 @@ body {
   color: var(--ivory);
 }
 
+.skin-card-random {
+  border-style: dashed;
+  color: var(--ivory);
+}
+
+.skin-card-random:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.skin-random-thumb {
+  background: radial-gradient(circle at 50% 40%, rgba(167, 139, 250, 0.2), rgba(28, 17, 38, 0.9));
+}
+
+.skin-random-icon {
+  font-size: 1.65rem;
+  line-height: 1;
+}
+
 .skin-thumb-wrap {
   width: 72px;
   height: 92px;
@@ -1988,6 +2006,94 @@ body {
 }
 
 /* Collapsible Read-Only Chat Drawer */
+.cs-header.turn-soon {
+  border-color: rgba(245, 203, 122, 0.45);
+  box-shadow: 0 0 0 1px rgba(245, 203, 122, 0.14);
+}
+
+.turn-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.turn-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+}
+
+.turn-pill.soon {
+  background: rgba(245, 203, 122, 0.16);
+  color: #f5cb7a;
+}
+
+.turn-detail {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
+.match-summary-card {
+  gap: 12px;
+}
+
+.match-timer-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ivory);
+  font-size: 0.84rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.match-timer-pill.live {
+  background: rgba(52, 211, 153, 0.12);
+  color: #6ee7b7;
+}
+
+.match-summary-body {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.match-avatar {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  flex-shrink: 0;
+}
+
+.match-summary-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.match-spells {
+  display: flex;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.match-spells img {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+}
+
 .chat-drawer {
   border-radius: 16px;
   border: 1px solid var(--border-subtle);

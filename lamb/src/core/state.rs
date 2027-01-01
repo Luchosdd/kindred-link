@@ -228,12 +228,30 @@ pub struct ChampSelectPlayer {
 #[serde(rename_all = "camelCase")]
 pub struct ChampSelectAction {
     pub id: i64,
+    #[serde(default)]
+    pub turn_index: usize,
     pub actor_cell_id: i64,
     pub action_type: String,
     pub champion_id: i64,
     pub completed: bool,
     pub is_in_progress: bool,
     pub is_ally_action: bool,
+}
+
+/// Resumen mínimo de la partida en curso o recién finalizada (solo datos propios).
+/// Nunca contiene nombres, PUUIDs ni estadísticas de otros jugadores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveMatchSummary {
+    pub queue_id: i64,
+    pub game_mode: String,
+    pub map_id: i64,
+    pub champion_id: i64,
+    pub assigned_position: String,
+    pub spell1_id: i64,
+    pub spell2_id: i64,
+    pub started_at_ms: u64,
+    pub ended_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,6 +365,8 @@ pub struct KindredState {
     pub lobby: Option<LobbyState>,
     pub ready_check: Option<ReadyCheckState>,
     pub champ_select: Option<ChampSelectState>,
+    #[serde(default)]
+    pub active_match: Option<ActiveMatchSummary>,
     pub runes: RunesState,
 }
 
@@ -366,9 +386,148 @@ impl KindredState {
             lobby: None,
             ready_check: None,
             champ_select: None,
+            active_match: None,
             runes: RunesState::default(),
         }
     }
+}
+
+/// Extrae el resumen de la partida activa/recién finalizada desde `/lol-gameflow/v1/session`
+/// filtrando únicamente al jugador local (sin nombres, PUUIDs ni datos de terceros).
+pub fn parse_active_match_summary(
+    session_raw: &Value,
+    local_summoner_id: Option<i64>,
+    local_puuid: Option<&str>,
+    prev: Option<&ActiveMatchSummary>,
+    now_ms: u64,
+    is_ended: bool,
+) -> Option<ActiveMatchSummary> {
+    let queue_id = session_raw
+        .pointer("/gameData/queue/id")
+        .and_then(Value::as_i64)
+        .filter(|&id| id > 0)
+        .or_else(|| prev.map(|p| p.queue_id))
+        .unwrap_or(-1);
+    let game_mode = session_raw
+        .pointer("/gameData/queue/gameMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| prev.map(|p| p.game_mode.clone()))
+        .unwrap_or_default();
+    let map_id = session_raw
+        .pointer("/map/id")
+        .and_then(Value::as_i64)
+        .or_else(|| session_raw.pointer("/gameData/queue/mapId").and_then(Value::as_i64))
+        .filter(|&id| id > 0)
+        .or_else(|| prev.map(|p| p.map_id))
+        .unwrap_or(11);
+
+    let local_puuid_norm = local_puuid
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let matches_local = |entry: &Value| -> bool {
+        let sid = entry.get("summonerId").and_then(Value::as_i64).unwrap_or(0);
+        if local_summoner_id.is_some_and(|me| me > 0 && sid == me) {
+            return true;
+        }
+        if let Some(me_puuid) = local_puuid_norm.as_deref() {
+            if let Some(entry_puuid) = entry.get("puuid").and_then(Value::as_str) {
+                if entry_puuid.trim().eq_ignore_ascii_case(me_puuid) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    let mut champion_id = prev.map(|p| p.champion_id).unwrap_or(0);
+    let mut assigned_position = prev
+        .map(|p| p.assigned_position.clone())
+        .unwrap_or_default();
+    let mut spell1_id = prev.map(|p| p.spell1_id).unwrap_or(0);
+    let mut spell2_id = prev.map(|p| p.spell2_id).unwrap_or(0);
+
+    for path in ["/gameData/teamOne", "/gameData/teamTwo"] {
+        if let Some(team) = session_raw.pointer(path).and_then(Value::as_array) {
+            if let Some(me) = team.iter().find(|entry| matches_local(entry)) {
+                if let Some(cid) = me.get("championId").and_then(Value::as_i64) {
+                    if cid > 0 {
+                        champion_id = cid;
+                    }
+                }
+                if let Some(pos) = me
+                    .get("selectedPosition")
+                    .or_else(|| me.get("assignedPosition"))
+                    .and_then(Value::as_str)
+                {
+                    let trimmed = pos.trim();
+                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("NONE") {
+                        assigned_position = trimmed.to_string();
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some(selections) = session_raw
+        .pointer("/gameData/playerChampionSelections")
+        .and_then(Value::as_array)
+    {
+        if let Some(sel) = selections.iter().find(|entry| matches_local(entry)) {
+            if let Some(cid) = sel.get("championId").and_then(Value::as_i64) {
+                if cid > 0 {
+                    champion_id = cid;
+                }
+            }
+            if let Some(s1) = sel.get("spell1Id").and_then(Value::as_i64) {
+                if s1 > 0 {
+                    spell1_id = s1;
+                }
+            }
+            if let Some(s2) = sel.get("spell2Id").and_then(Value::as_i64) {
+                if s2 > 0 {
+                    spell2_id = s2;
+                }
+            }
+        }
+    }
+
+    if champion_id <= 0 && queue_id <= 0 {
+        return prev.cloned();
+    }
+
+    let started_at_ms = prev
+        .map(|p| p.started_at_ms)
+        .filter(|&t| t > 0)
+        .or_else(|| {
+            session_raw
+                .pointer("/gameData/gameStartTime")
+                .and_then(Value::as_u64)
+                .filter(|&t| t > 1_000_000_000_000)
+        })
+        .unwrap_or(now_ms);
+
+    let ended_at_ms = if is_ended {
+        prev.and_then(|p| p.ended_at_ms).or(Some(now_ms))
+    } else {
+        None
+    };
+
+    Some(ActiveMatchSummary {
+        queue_id,
+        game_mode,
+        map_id,
+        champion_id,
+        assigned_position,
+        spell1_id,
+        spell2_id,
+        started_at_ms,
+        ended_at_ms,
+    })
 }
 
 /// Ordena un par de hechizos recomendados `[spell1Id, spell2Id]` (D, F) según la preferencia de Flash.
@@ -1516,10 +1675,10 @@ pub fn parse_champ_select_state(
         .and_then(Value::as_array)
         .map(|groups| {
             let mut out = Vec::new();
-            for group in groups {
+            for (turn_index, group) in groups.iter().enumerate() {
                 if let Some(items) = group.as_array() {
                     for action in items {
-                        if let Some(parsed) = parse_cs_action(action) {
+                        if let Some(parsed) = parse_cs_action(action, turn_index) {
                             out.push(parsed);
                         }
                     }
@@ -1632,9 +1791,10 @@ fn parse_cs_team(team: Option<&Value>, local_cell_id: i64) -> Vec<ChampSelectPla
         .collect()
 }
 
-fn parse_cs_action(raw: &Value) -> Option<ChampSelectAction> {
+fn parse_cs_action(raw: &Value, turn_index: usize) -> Option<ChampSelectAction> {
     Some(ChampSelectAction {
         id: raw.get("id").and_then(Value::as_i64)?,
+        turn_index,
         actor_cell_id: raw.get("actorCellId").and_then(Value::as_i64).unwrap_or(-1),
         action_type: raw
             .get("type")
@@ -2459,5 +2619,60 @@ mod tests {
             order_recommended_spells([6, 11], FlashSlot::F, Some((12, 4))),
             [6, 11]
         );
+    }
+
+    #[test]
+    fn parses_active_match_summary_for_local_player_only_and_preserves_turn_index() {
+        let session = json!({
+            "map": { "id": 11 },
+            "gameData": {
+                "queue": { "id": 420, "gameMode": "CLASSIC", "mapId": 11 },
+                "teamOne": [
+                    { "summonerId": 999, "puuid": "other-puuid", "championId": 157, "summonerName": "OtherPlayer" },
+                    { "summonerId": 42, "puuid": "ME-PUUID", "championId": 203, "selectedPosition": "JUNGLE", "summonerName": "MeName" }
+                ],
+                "teamTwo": [
+                    { "summonerId": 777, "puuid": "enemy-puuid", "championId": 55, "summonerName": "EnemyPlayer" }
+                ],
+                "playerChampionSelections": [
+                    { "summonerId": 999, "puuid": "other-puuid", "championId": 157, "spell1Id": 4, "spell2Id": 14 },
+                    { "summonerId": 42, "puuid": "me-puuid", "championId": 203, "spell1Id": 11, "spell2Id": 4 }
+                ]
+            }
+        });
+
+        let active = parse_active_match_summary(&session, Some(42), Some("me-puuid"), None, 10_000, false)
+            .expect("debe parsear resumen");
+        assert_eq!(active.queue_id, 420);
+        assert_eq!(active.champion_id, 203);
+        assert_eq!(active.assigned_position, "JUNGLE");
+        assert_eq!(active.spell1_id, 11);
+        assert_eq!(active.spell2_id, 4);
+        assert_eq!(active.started_at_ms, 10_000);
+        assert_eq!(active.ended_at_ms, None);
+
+        let ended = parse_active_match_summary(&session, Some(42), Some("me-puuid"), Some(&active), 50_000, true)
+            .expect("debe congelar ended_at_ms");
+        assert_eq!(ended.started_at_ms, 10_000);
+        assert_eq!(ended.ended_at_ms, Some(50_000));
+
+        let serialized = serde_json::to_string(&ended).unwrap();
+        for forbidden in ["OtherPlayer", "EnemyPlayer", "MeName", "other-puuid", "enemy-puuid", "me-puuid", "999", "777"] {
+            assert!(!serialized.contains(forbidden), "no debe filtrar {forbidden}");
+        }
+
+        let cs_raw = json!({
+            "localPlayerCellId": 0,
+            "myTeam": [{ "cellId": 0 }],
+            "theirTeam": [{ "cellId": 1 }],
+            "actions": [
+                [{ "id": 1, "actorCellId": 0, "type": "ban", "championId": 0, "completed": true, "isInProgress": false }],
+                [{ "id": 2, "actorCellId": 1, "type": "pick", "championId": 0, "completed": false, "isInProgress": true }]
+            ],
+            "bans": { "myTeamBans": [], "theirTeamBans": [] }
+        });
+        let cs = parse_champ_select_state(&cs_raw, 1_000, ChampSelectMeta::default());
+        assert_eq!(cs.actions[0].turn_index, 0);
+        assert_eq!(cs.actions[1].turn_index, 1);
     }
 }

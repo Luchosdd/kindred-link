@@ -15,6 +15,7 @@ import {
 } from '../store/session';
 import {
   computePickedChampionIds,
+  computeTurnStatus,
   groupArenaRivalTeams,
   roleLabelEs,
   sanitizeAllowedChampionIds,
@@ -143,17 +144,8 @@ export function ChampSelectView() {
       (braveryId !== null && activeLocalAction.championId === braveryId));
   const rivalArenaTeams = isArena ? groupArenaRivalTeams(cs.theirTeam, cs.myTeam.length) : [];
 
-  const turnBanner = activeLocalAction
-    ? isBanTurn
-      ? '¡Tu turno de BANEAR!'
-      : '¡Tu turno de ELEGIR!'
-    : cs.phase === 'PLANNING'
-      ? 'Preseleccioná tu campeón (hover)'
-      : cs.phase === 'FINALIZATION'
-        ? isArena
-          ? 'Revisá tu skin y preparate'
-          : 'Revisá hechizos, runas y skins'
-        : 'Esperando tu turno…';
+  const turnStatus = computeTurnStatus(cs);
+  const turnBanner = turnStatus.headline;
 
   const confirmedChampion =
     targetAction && targetAction.championId > 0 ? findChamp(targetAction.championId) : null;
@@ -235,11 +227,35 @@ export function ChampSelectView() {
         </section>
       )}
 
-      <section class={`card cs-header ${activeLocalAction ? (isBanTurn ? 'turn-ban' : 'turn-pick') : ''}`}>
+      <section
+        class={`card cs-header ${
+          activeLocalAction
+            ? isBanTurn
+              ? 'turn-ban'
+              : 'turn-pick'
+            : turnStatus.kind === 'nextUp'
+              ? 'turn-soon'
+              : ''
+        }`}
+      >
         <div class="phase-banner">
           <div>
             <p class="section-title">{csPhaseLabel(cs.phase)}</p>
             <div class="phase-label">{turnBanner}</div>
+            {(turnStatus.badge || turnStatus.detail) && (
+              <div class="turn-meta-row">
+                {turnStatus.badge && (
+                  <span
+                    class={`turn-pill ${turnStatus.kind === 'nextUp' ? 'soon' : ''}`}
+                  >
+                    {turnStatus.badge}
+                  </span>
+                )}
+                {turnStatus.detail && (
+                  <span class="turn-detail">{turnStatus.detail}</span>
+                )}
+              </div>
+            )}
           </div>
           <div class="timer-badge">{remaining}s</div>
         </div>

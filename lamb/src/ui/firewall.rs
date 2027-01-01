@@ -77,6 +77,35 @@ pub fn open_local_test_in_browser(port: u16) -> Result<(), String> {
     }
 }
 
+/// Abre una carpeta local en el Explorador de Windows (bajo clic explícito del usuario).
+#[cfg(windows)]
+pub fn open_directory_in_explorer(dir: &Path) -> Result<(), String> {
+    use crate::ui::to_wide;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let _ = std::fs::create_dir_all(dir);
+    let verb = to_wide("open");
+    let target = to_wide(&dir.to_string_lossy());
+
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err("No se pudo abrir la carpeta de datos.".to_string())
+    }
+}
+
 #[cfg(not(windows))]
 pub fn request_firewall_allow_rule(_port: u16) -> Result<(), String> {
     Err("La regla de Firewall solo está disponible en Windows.".to_string())
@@ -85,6 +114,11 @@ pub fn request_firewall_allow_rule(_port: u16) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn open_local_test_in_browser(_port: u16) -> Result<(), String> {
     Err("Abrir navegador local solo está disponible en Windows.".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn open_directory_in_explorer(_dir: &Path) -> Result<(), String> {
+    Err("Abrir carpeta solo está disponible en Windows.".to_string())
 }
 
 #[cfg(test)]

@@ -4,13 +4,14 @@ use crate::core::commands::{ClientCommand, SwapAction};
 use crate::core::events::DomainEvent;
 use crate::core::state::{
     extract_inline_lobby_member_names, is_active_invitation_state, is_arena_mode,
-    order_recommended_spells, parse_champ_select_state, parse_chat_messages,
-    parse_friend_name_maps, parse_friend_short_name_maps, parse_friends_list,
+    order_recommended_spells, parse_active_match_summary, parse_champ_select_state,
+    parse_chat_messages, parse_friend_name_maps, parse_friend_short_name_maps, parse_friends_list,
     parse_lobby_state_with_names, parse_lol_queues, parse_party_invitations,
     parse_queue_penalties, parse_ready_check_state, parse_received_invitations,
     parse_recommended_pages, parse_runes_state, parse_skin_carousel, unix_now_ms,
-    ChampSelectAction, ChampSelectMeta, ChampSelectSkinsResponse, FriendSummary, GameflowPhase,
-    KindredState, ReadOnlyChatResponse, RecommendedRunePage, SwapKind,
+    ActiveMatchSummary, ChampSelectAction, ChampSelectMeta, ChampSelectSkinsResponse,
+    FriendSummary, GameflowPhase, KindredState, ReadOnlyChatResponse, RecommendedRunePage,
+    SwapKind,
 };
 use crate::ddragon::cache::DDragonCache;
 use crate::lcu::client::{LcuClient, LcuError, LcuWsClient, MVP_LCU_EVENTS};
@@ -146,10 +147,26 @@ impl LambEngine {
         self.state_tx.borrow().clone()
     }
 
+    pub fn ddragon(&self) -> &Arc<DDragonCache> {
+        &self.ddragon
+    }
+
     pub fn set_flash_slot(&self, slot: FlashSlot) -> KindredState {
         self.update_state(|s| {
             if s.flash_slot != slot {
                 s.flash_slot = slot;
+                true
+            } else {
+                false
+            }
+        });
+        self.snapshot()
+    }
+
+    pub fn set_locale(&self, locale: String) -> KindredState {
+        self.update_state(|s| {
+            if s.locale != locale {
+                s.locale = locale;
                 true
             } else {
                 false
@@ -320,6 +337,7 @@ impl LambEngine {
                 s.lobby = None;
                 s.ready_check = None;
                 s.champ_select = None;
+                s.active_match = None;
                 s.runes = Default::default();
                 if prev_phase != GameflowPhase::Disconnected {
                     let _ = self.events_tx.send(DomainEvent::PhaseChanged {
@@ -890,6 +908,41 @@ impl LambEngine {
             self.refresh_champ_select_metadata(client).await;
             self.refresh_champ_select(client).await;
         }
+        if matches!(
+            phase,
+            GameflowPhase::InProgress
+                | GameflowPhase::Reconnect
+                | GameflowPhase::WaitingForStats
+                | GameflowPhase::EndOfGame
+        ) {
+            let is_ended = matches!(phase, GameflowPhase::WaitingForStats | GameflowPhase::EndOfGame);
+            self.refresh_active_match(client, is_ended).await;
+        }
+    }
+
+    async fn refresh_active_match(&self, client: &LcuClient, is_ended: bool) {
+        let Ok(raw) = client.get_value("/lol-gameflow/v1/session").await else {
+            return;
+        };
+        let local_id = *self.local_summoner_id.read().await;
+        let local_puuid = self.local_puuid.read().await.clone();
+        let now_ms = unix_now_ms();
+        self.update_state(|s| {
+            let next = parse_active_match_summary(
+                &raw,
+                local_id,
+                local_puuid.as_deref(),
+                s.active_match.as_ref(),
+                now_ms,
+                is_ended,
+            );
+            if next != s.active_match {
+                s.active_match = next;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     async fn handle_lcu_event(
@@ -906,10 +959,50 @@ impl LambEngine {
                 let next_phase = GameflowPhase::from_lcu_str(phase_str);
                 let prev_phase = self.snapshot().phase;
                 if prev_phase != next_phase {
+                    let is_match_phase = matches!(
+                        next_phase,
+                        GameflowPhase::InProgress
+                            | GameflowPhase::Reconnect
+                            | GameflowPhase::WaitingForStats
+                            | GameflowPhase::EndOfGame
+                    );
+                    let is_ended = matches!(
+                        next_phase,
+                        GameflowPhase::WaitingForStats | GameflowPhase::EndOfGame
+                    );
                     self.update_state(|s| {
                         s.phase = next_phase.clone();
                         if next_phase != GameflowPhase::ReadyCheck {
                             s.ready_check = None;
+                        }
+                        if is_match_phase {
+                            if let Some(ref mut m) = s.active_match {
+                                if is_ended && m.ended_at_ms.is_none() {
+                                    m.ended_at_ms = Some(now_ms);
+                                }
+                            } else if let Some(cs) = s.champ_select.as_ref() {
+                                if let Some(me) = cs.my_team.iter().find(|p| p.is_local_player) {
+                                    let q_id = s.lobby.as_ref().map(|l| l.queue_id).unwrap_or(-1);
+                                    let mode = s
+                                        .lobby
+                                        .as_ref()
+                                        .map(|l| l.game_mode.clone())
+                                        .unwrap_or_default();
+                                    s.active_match = Some(ActiveMatchSummary {
+                                        queue_id: q_id,
+                                        game_mode: mode,
+                                        map_id: if cs.is_aram { 12 } else { 11 },
+                                        champion_id: me.champion_id,
+                                        assigned_position: me.assigned_position.clone(),
+                                        spell1_id: me.spell1_id,
+                                        spell2_id: me.spell2_id,
+                                        started_at_ms: now_ms,
+                                        ended_at_ms: is_ended.then_some(now_ms),
+                                    });
+                                }
+                            }
+                        } else {
+                            s.active_match = None;
                         }
                         if next_phase != GameflowPhase::ChampSelect {
                             s.champ_select = None;
@@ -921,6 +1014,10 @@ impl LambEngine {
                         from: prev_phase,
                         to: next_phase.clone(),
                     });
+
+                    if is_match_phase {
+                        self.refresh_active_match(client, is_ended).await;
+                    }
 
                     if next_phase == GameflowPhase::ReadyCheck {
                         self.refresh_ready_check(client).await;

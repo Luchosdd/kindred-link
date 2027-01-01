@@ -6,6 +6,7 @@ import {
   isGuardStillValid,
   isStale,
   shouldIgnoreStaleSnapshot,
+  shouldReloadCatalog,
   STALE_THRESHOLD_MS,
   unpairDevice,
 } from './session';
@@ -108,6 +109,23 @@ describe('unpairDevice cleanup', () => {
     commandNotice.value = { tone: 'warn', text: 'Aviso temporal' };
     unpairDevice('Sesión revocada');
     expect(commandNotice.value).toBeNull();
+  });
+
+  it('reloads Data Dragon catalog when patch version or locale changes', () => {
+    const state = makeChampSelectState();
+    state.ddragonVersion = '16.24.1';
+    state.locale = 'es_MX';
+    const baseCat = {
+      version: '16.24.1',
+      locale: 'es_MX',
+      champions: [],
+      spells: [],
+      runeStyles: [],
+    };
+    expect(shouldReloadCatalog(null, state)).toBe(true);
+    expect(shouldReloadCatalog(baseCat, state)).toBe(false);
+    expect(shouldReloadCatalog(baseCat, { ...state, ddragonVersion: '16.25.1' })).toBe(true);
+    expect(shouldReloadCatalog(baseCat, { ...state, locale: 'es_AR' })).toBe(true);
   });
 });
 
